@@ -1,0 +1,6 @@
+{
+  "name": "VishPath – Snakebite Emergency Response & Antivenom Routing System",
+  "description": "Real-data-only mobile-first snakebite emergency response, antivenom routing, and Gemini-powered non-diagnostic snake image identification system for India.",
+  "requestFramePermissions": ["geolocation", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
