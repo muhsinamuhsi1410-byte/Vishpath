@@ -9,11 +9,44 @@ import { parseManualCoordinates } from '../utils/validation';
 
 const LOCATION_CHANGE_EVENT = 'vishpath:location-updated';
 
+/**
+ * Ephemeral in-memory holder for browser GPS fixes.
+ * Privacy rule: precise GPS coordinates are NEVER written to localStorage or transmitted
+ * to VishPath backend servers.
+ */
+let ephemeralGpsLocation: UserLocation | null = null;
+
+export type GeolocationErrorCode =
+  | 'UNSUPPORTED'
+  | 'PERMISSION_DENIED'
+  | 'POSITION_UNAVAILABLE'
+  | 'TIMEOUT'
+  | 'INVALID_COORDINATES'
+  | 'UNKNOWN';
+
+export class GeolocationDetectionError extends Error {
+  code: GeolocationErrorCode;
+
+  constructor(code: GeolocationErrorCode, message: string) {
+    super(message);
+    this.name = 'GeolocationDetectionError';
+    this.code = code;
+  }
+}
+
 export function loadSavedUserLocation(): UserLocation {
+  if (ephemeralGpsLocation) {
+    return ephemeralGpsLocation;
+  }
   try {
     const raw = window.localStorage.getItem(APP_CONFIG.storageKeys.userLocation);
     if (!raw) return DEFAULT_USER_LOCATION;
     const parsed = JSON.parse(raw) as UserLocation;
+    // Privacy safeguard: never reload previously persisted precise GPS coordinates from disk
+    if (parsed && parsed.source === 'gps') {
+      window.localStorage.removeItem(APP_CONFIG.storageKeys.userLocation);
+      return DEFAULT_USER_LOCATION;
+    }
     if (parsed && typeof parsed.label === 'string' && typeof parsed.isReliable === 'boolean') {
       return parsed;
     }
@@ -25,14 +58,27 @@ export function loadSavedUserLocation(): UserLocation {
 
 export function saveUserLocation(location: UserLocation): void {
   try {
-    window.localStorage.setItem(APP_CONFIG.storageKeys.userLocation, JSON.stringify(location));
-    window.dispatchEvent(new CustomEvent(LOCATION_CHANGE_EVENT));
+    if (location.source === 'gps') {
+      // Keep precise GPS strictly in memory for the current session only
+      ephemeralGpsLocation = location;
+    } else {
+      ephemeralGpsLocation = null;
+      if (location.source === 'unset') {
+        window.localStorage.removeItem(APP_CONFIG.storageKeys.userLocation);
+      } else {
+        window.localStorage.setItem(APP_CONFIG.storageKeys.userLocation, JSON.stringify(location));
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(LOCATION_CHANGE_EVENT));
+    }
   } catch {
     // Ignore storage errors
   }
 }
 
 export function clearSavedUserLocation(): UserLocation {
+  ephemeralGpsLocation = null;
   saveUserLocation(UNSET_USER_LOCATION);
   return UNSET_USER_LOCATION;
 }
@@ -156,64 +202,110 @@ export function resolveManualLocationInput(query: string): UserLocation | null {
 }
 
 /**
- * Requests browser Geolocation API coordinates with user permission and clear error messages.
+ * Requests browser Geolocation API coordinates ONLY when explicitly triggered by user action.
+ * Never assumes a fallback coordinate or silently requests permission.
  */
-export function requestBrowserLocation(): Promise<UserLocation> {
+export function requestBrowserLocation(
+  geolocationApi?: Pick<Geolocation, 'getCurrentPosition'>
+): Promise<UserLocation> {
   return new Promise((resolve, reject) => {
-    if (!('geolocation' in navigator)) {
+    const geo =
+      geolocationApi ??
+      (typeof navigator !== 'undefined' && 'geolocation' in navigator
+        ? navigator.geolocation
+        : undefined);
+
+    if (!geo || typeof geo.getCurrentPosition !== 'function') {
       reject(
-        new Error(
-          'Browser GPS detection is unavailable on this device. Select your State, District, and City below.'
+        new GeolocationDetectionError(
+          'UNSUPPORTED',
+          'Browser location services are unavailable on this device or browser. You can still select your State, District, and City manually.'
         )
       );
       return;
     }
 
-    navigator.geolocation.getCurrentPosition(
+    geo.getCurrentPosition(
       (position) => {
+        const lat = position?.coords?.latitude;
+        const lng = position?.coords?.longitude;
+        if (
+          typeof lat !== 'number' ||
+          typeof lng !== 'number' ||
+          !Number.isFinite(lat) ||
+          !Number.isFinite(lng) ||
+          lat < -90 ||
+          lat > 90 ||
+          lng < -180 ||
+          lng > 180
+        ) {
+          reject(
+            new GeolocationDetectionError(
+              'INVALID_COORDINATES',
+              'Your browser returned invalid coordinates. Please try again or choose your location manually.'
+            )
+          );
+          return;
+        }
+
+        const rawAccuracy = position.coords.accuracy;
+        const accuracyMeters =
+          typeof rawAccuracy === 'number' && Number.isFinite(rawAccuracy) && rawAccuracy > 0
+            ? Math.round(rawAccuracy)
+            : undefined;
+
         resolve({
-          label: 'Current GPS Location',
+          label: 'Current Location (Browser GPS)',
           state: '',
-          district: 'Detected via Browser GPS',
+          district: 'Detected via Browser Geolocation',
           city: '',
           coordinates: {
-            lat: Number(position.coords.latitude.toFixed(5)),
-            lng: Number(position.coords.longitude.toFixed(5)),
+            lat: Number(lat.toFixed(6)),
+            lng: Number(lng.toFixed(6)),
           },
           source: 'gps',
           isReliable: true,
+          accuracyMeters,
+          detectedAt: new Date().toISOString(),
         });
       },
       (error) => {
-        switch (error.code) {
-          case error.PERMISSION_DENIED:
-            reject(
-              new Error(
-                'Location permission was denied. Please choose your State, District, and City below or enter coordinates.'
-              )
-            );
-            break;
-          case error.POSITION_UNAVAILABLE:
-            reject(
-              new Error(
-                'Current GPS position is unavailable. Select your State, District, and City below.'
-              )
-            );
-            break;
-          case error.TIMEOUT:
-            reject(
-              new Error(
-                'Location detection timed out. Try again or select your State, District, and City manually.'
-              )
-            );
-            break;
-          default:
-            reject(
-              new Error('Unable to detect current location. Choose your State and City below.')
-            );
+        const code = error?.code;
+        if (code === 1 || code === error?.PERMISSION_DENIED) {
+          reject(
+            new GeolocationDetectionError(
+              'PERMISSION_DENIED',
+              'Location permission was denied. Allow location access in your browser settings and try again, or select your State, District, and City manually.'
+            )
+          );
+          return;
         }
+        if (code === 2 || code === error?.POSITION_UNAVAILABLE) {
+          reject(
+            new GeolocationDetectionError(
+              'POSITION_UNAVAILABLE',
+              'Your current location is temporarily unavailable from your device or network. Check GPS/location services or select your location manually.'
+            )
+          );
+          return;
+        }
+        if (code === 3 || code === error?.TIMEOUT) {
+          reject(
+            new GeolocationDetectionError(
+              'TIMEOUT',
+              'Location detection timed out before a GPS fix was obtained. Move to an open area and try again, or select your location manually.'
+            )
+          );
+          return;
+        }
+        reject(
+          new GeolocationDetectionError(
+            'UNKNOWN',
+            'Unable to detect your current location. Please try again or choose your State, District, and City manually.'
+          )
+        );
       },
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
     );
   });
 }

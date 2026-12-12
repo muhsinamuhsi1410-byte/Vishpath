@@ -1,12 +1,18 @@
 import React, { useEffect, useRef } from 'react';
 import L from 'leaflet';
+import { Crosshair, Loader2 } from 'lucide-react';
 import { APP_CONFIG } from '../data/appConfig';
 import type { AntivenomStockStatus, Coordinates, HospitalWithStock } from '../types';
-import { formatDistanceKm } from '../utils/formatters';
+import { formatCoords, formatDistanceKm } from '../utils/formatters';
 
 interface HospitalMapProps {
   userCoords: Coordinates | null;
   userLabel: string;
+  userAccuracyMeters?: number;
+  isGpsLocation?: boolean;
+  centerOnUserTrigger?: number;
+  onRequestCurrentLocation?: () => void;
+  isLocating?: boolean;
   hospitals: HospitalWithStock[];
   selectedHospitalId: string | null;
   onSelectHospital?: (hospitalId: string) => void;
@@ -38,13 +44,15 @@ function createHospitalMarkerIcon(
   });
 }
 
-function createUserMarkerIcon(): L.DivIcon {
+function createUserMarkerIcon(isGps: boolean): L.DivIcon {
+  const fill = isGps ? '#1D4ED8' : '#0B1E3B';
+  const halo = isGps ? 'rgba(29,78,216,0.28)' : 'rgba(11,30,59,0.22)';
   return L.divIcon({
     className: 'vishpath-user-pin',
-    iconSize: [28, 28],
-    iconAnchor: [14, 14],
-    popupAnchor: [0, -14],
-    html: `<div style="width:28px;height:28px;border-radius:9999px;background:#0B1E3B;border:3px solid #ffffff;box-shadow:0 0 0 4px rgba(11,30,59,0.22);display:flex;align-items:center;justify-content:center;"><div style="width:8px;height:8px;border-radius:9999px;background:#ffffff;"></div></div>`,
+    iconSize: [30, 30],
+    iconAnchor: [15, 15],
+    popupAnchor: [0, -15],
+    html: `<div style="width:30px;height:30px;border-radius:9999px;background:${fill};border:3px solid #ffffff;box-shadow:0 0 0 5px ${halo}, 0 2px 8px rgba(15,23,42,0.35);display:flex;align-items:center;justify-content:center;"><div style="width:9px;height:9px;border-radius:9999px;background:#ffffff;"></div></div>`,
   });
 }
 
@@ -57,13 +65,33 @@ function escapeHtml(text: string): string {
     .replaceAll("'", '&#39;');
 }
 
+function isValidCoordinate(coords: Coordinates | null | undefined): coords is Coordinates {
+  return (
+    Boolean(coords) &&
+    typeof coords?.lat === 'number' &&
+    typeof coords?.lng === 'number' &&
+    Number.isFinite(coords.lat) &&
+    Number.isFinite(coords.lng) &&
+    coords.lat >= -90 &&
+    coords.lat <= 90 &&
+    coords.lng >= -180 &&
+    coords.lng <= 180
+  );
+}
+
 /**
  * Interactive Leaflet + OpenStreetMap component plotting ONLY verified real hospital
- * coordinates across India. Never generates fictional markers or fake routes.
+ * coordinates across India and the user's detected/selected location.
+ * Never generates fictional markers or fake routes.
  */
 export const HospitalMap: React.FC<HospitalMapProps> = ({
   userCoords,
   userLabel,
+  userAccuracyMeters,
+  isGpsLocation = false,
+  centerOnUserTrigger = 0,
+  onRequestCurrentLocation,
+  isLocating = false,
   hospitals,
   selectedHospitalId,
   onSelectHospital,
@@ -73,15 +101,24 @@ export const HospitalMap: React.FC<HospitalMapProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layersRef = useRef<L.LayerGroup | null>(null);
+  const onSelectHospitalRef = useRef(onSelectHospital);
+  const lastHandledCenterTriggerRef = useRef<number>(centerOnUserTrigger);
+
+  useEffect(() => {
+    onSelectHospitalRef.current = onSelectHospital;
+  }, [onSelectHospital]);
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
-    const initialCenter: [number, number] = userCoords
+    const hasValidUser = isValidCoordinate(userCoords);
+    const initialCenter: [number, number] = hasValidUser
       ? [userCoords.lat, userCoords.lng]
       : [APP_CONFIG.mapConfig.indiaCenter.lat, APP_CONFIG.mapConfig.indiaCenter.lng];
-    const initialZoom = userCoords
-      ? APP_CONFIG.mapConfig.cityZoom
+    const initialZoom = hasValidUser
+      ? isGpsLocation
+        ? 14
+        : APP_CONFIG.mapConfig.cityZoom
       : APP_CONFIG.mapConfig.indiaZoom;
 
     const map = L.map(containerRef.current, {
@@ -118,28 +155,64 @@ export const HospitalMap: React.FC<HospitalMapProps> = ({
 
     layerGroup.clearLayers();
 
-    if (userCoords) {
-      const userMarker = L.marker([userCoords.lat, userCoords.lng], {
-        icon: createUserMarkerIcon(),
-        zIndexOffset: 400,
+    const validUserCoords = isValidCoordinate(userCoords) ? userCoords : null;
+    let userMarkerRef: L.Marker | null = null;
+
+    if (validUserCoords) {
+      if (
+        isGpsLocation &&
+        typeof userAccuracyMeters === 'number' &&
+        Number.isFinite(userAccuracyMeters) &&
+        userAccuracyMeters > 0 &&
+        userAccuracyMeters <= 5000
+      ) {
+        const accuracyCircle = L.circle([validUserCoords.lat, validUserCoords.lng], {
+          radius: userAccuracyMeters,
+          color: '#1D4ED8',
+          weight: 1.5,
+          fillColor: '#3B82F6',
+          fillOpacity: 0.12,
+          interactive: false,
+        });
+        layerGroup.addLayer(accuracyCircle);
+      }
+
+      const accuracyLine =
+        isGpsLocation && typeof userAccuracyMeters === 'number'
+          ? `<div style="font-size:11px;color:#475569;margin-top:2px;">GPS accuracy: ~${escapeHtml(
+              String(userAccuracyMeters)
+            )} m</div>`
+          : '';
+
+      const userMarker = L.marker([validUserCoords.lat, validUserCoords.lng], {
+        icon: createUserMarkerIcon(isGpsLocation),
+        zIndexOffset: 500,
       }).bindPopup(
-        `<div style="font-size:13px;line-height:1.4;"><strong>Your Location</strong><br/>${escapeHtml(
-          userLabel
-        )}</div>`
+        `<div style="font-size:13px;line-height:1.45;">
+          <strong>${isGpsLocation ? 'Your Current Location' : 'Selected Location'}</strong><br/>
+          ${escapeHtml(userLabel)}
+          <div style="font-family:monospace;font-size:11px;color:#334155;margin-top:3px;">${escapeHtml(
+            formatCoords(validUserCoords.lat, validUserCoords.lng)
+          )}</div>
+          ${accuracyLine}
+        </div>`
       );
       layerGroup.addLayer(userMarker);
+      userMarkerRef = userMarker;
     }
 
     let selectedHospital: HospitalWithStock | undefined;
     const mappedPoints: [number, number][] = [];
 
     hospitals.forEach((hospital) => {
-      if (!hospital.isSourceVerified) return;
-      if (hospital.id === selectedHospitalId) {
+      // Strictly exclude unverified records or invalid coordinates
+      if (!hospital.isSourceVerified || !isValidCoordinate(hospital.coordinates)) return;
+
+      const isSelected = hospital.id === selectedHospitalId;
+      if (isSelected) {
         selectedHospital = hospital;
       }
 
-      const isSelected = hospital.id === selectedHospitalId;
       mappedPoints.push([hospital.coordinates.lat, hospital.coordinates.lng]);
 
       const marker = L.marker([hospital.coordinates.lat, hospital.coordinates.lng], {
@@ -153,13 +226,16 @@ export const HospitalMap: React.FC<HospitalMapProps> = ({
           : 'Distance unavailable';
 
       marker.bindPopup(
-        `<div style="min-width:205px;font-size:12.5px;line-height:1.45;">
+        `<div style="min-width:215px;font-size:12.5px;line-height:1.45;">
           <div style="font-weight:700;color:#0B1E3B;margin-bottom:2px;">${escapeHtml(
             hospital.name
           )}</div>
           <div style="color:#475569;margin-bottom:4px;">${escapeHtml(hospital.city)}, ${escapeHtml(
           hospital.state
         )} · ${distanceLine}</div>
+          <div style="font-size:11.5px;color:#334155;margin-bottom:3px;">${escapeHtml(
+            hospital.emergencyDepartment
+          )}</div>
           <div style="font-weight:600;color:${getStatusColor(hospital.stock.status)};">
             Antivenom: ${escapeHtml(hospital.stock.status)}
           </div>
@@ -169,17 +245,35 @@ export const HospitalMap: React.FC<HospitalMapProps> = ({
         </div>`
       );
 
-      if (onSelectHospital) {
-        marker.on('click', () => {
-          onSelectHospital(hospital.id);
-        });
-      }
+      marker.on('click', () => {
+        onSelectHospitalRef.current?.(hospital.id);
+      });
 
       layerGroup.addLayer(marker);
       if (isSelected) {
         marker.openPopup();
       }
     });
+
+    const shouldFocusUserNow =
+      validUserCoords !== null && centerOnUserTrigger !== lastHandledCenterTriggerRef.current;
+
+    if (shouldFocusUserNow && validUserCoords) {
+      lastHandledCenterTriggerRef.current = centerOnUserTrigger;
+      map.setView([validUserCoords.lat, validUserCoords.lng], 14, { animate: true });
+      if (!selectedHospital && userMarkerRef) {
+        userMarkerRef.openPopup();
+      }
+      if (routeGeometry && routeGeometry.length > 1) {
+        const routeLine = L.polyline(routeGeometry, {
+          color: '#0B1E3B',
+          weight: 4,
+          opacity: 0.9,
+        });
+        layerGroup.addLayer(routeLine);
+      }
+      return;
+    }
 
     if (routeGeometry && routeGeometry.length > 1) {
       const routeLine = L.polyline(routeGeometry, {
@@ -188,35 +282,59 @@ export const HospitalMap: React.FC<HospitalMapProps> = ({
         opacity: 0.9,
       });
       layerGroup.addLayer(routeLine);
-      map.fitBounds(routeLine.getBounds(), { padding: [44, 44], maxZoom: 13 });
-    } else if (selectedHospital && userCoords) {
+      map.fitBounds(routeLine.getBounds(), { padding: [44, 44], maxZoom: 14 });
+    } else if (selectedHospital && validUserCoords) {
       const bounds = L.latLngBounds([
-        [userCoords.lat, userCoords.lng],
+        [validUserCoords.lat, validUserCoords.lng],
         [selectedHospital.coordinates.lat, selectedHospital.coordinates.lng],
       ]);
-      map.fitBounds(bounds, { padding: [52, 52], maxZoom: 13 });
+      map.fitBounds(bounds, { padding: [52, 52], maxZoom: 14 });
     } else if (selectedHospital) {
       map.setView(
         [selectedHospital.coordinates.lat, selectedHospital.coordinates.lng],
         APP_CONFIG.mapConfig.cityZoom
       );
-    } else if (userCoords && mappedPoints.length > 0) {
+    } else if (validUserCoords && mappedPoints.length > 0) {
       const focusPoints: [number, number][] = [
-        [userCoords.lat, userCoords.lng],
+        [validUserCoords.lat, validUserCoords.lng],
         ...mappedPoints.slice(0, 4),
       ];
-      map.fitBounds(L.latLngBounds(focusPoints), { padding: [44, 44], maxZoom: 11 });
+      map.fitBounds(L.latLngBounds(focusPoints), { padding: [44, 44], maxZoom: 13 });
     } else if (mappedPoints.length > 0) {
       map.fitBounds(L.latLngBounds(mappedPoints), { padding: [36, 36], maxZoom: 10 });
-    } else if (userCoords) {
-      map.setView([userCoords.lat, userCoords.lng], APP_CONFIG.mapConfig.cityZoom);
+    } else if (validUserCoords) {
+      map.setView(
+        [validUserCoords.lat, validUserCoords.lng],
+        isGpsLocation ? 14 : APP_CONFIG.mapConfig.cityZoom
+      );
+      if (isGpsLocation && userMarkerRef) {
+        userMarkerRef.openPopup();
+      }
     } else {
       map.setView(
         [APP_CONFIG.mapConfig.indiaCenter.lat, APP_CONFIG.mapConfig.indiaCenter.lng],
         APP_CONFIG.mapConfig.indiaZoom
       );
     }
-  }, [userCoords, userLabel, hospitals, selectedHospitalId, onSelectHospital, routeGeometry]);
+  }, [
+    userCoords?.lat,
+    userCoords?.lng,
+    userLabel,
+    userAccuracyMeters,
+    isGpsLocation,
+    centerOnUserTrigger,
+    hospitals,
+    selectedHospitalId,
+    routeGeometry,
+  ]);
+
+  const handleRecenterOnCurrent = () => {
+    if (isValidCoordinate(userCoords) && isGpsLocation && mapRef.current) {
+      mapRef.current.setView([userCoords.lat, userCoords.lng], 14, { animate: true });
+      return;
+    }
+    onRequestCurrentLocation?.();
+  };
 
   return (
     <div className="relative rounded-2xl border border-slate-200 overflow-hidden bg-slate-100">
@@ -224,12 +342,42 @@ export const HospitalMap: React.FC<HospitalMapProps> = ({
         ref={containerRef}
         className={`w-full ${heightClassName}`}
         role="region"
-        aria-label="Interactive OpenStreetMap plotting verified hospital coordinates across India"
+        aria-label="Interactive OpenStreetMap plotting your location and verified hospitals across India"
       />
+
+      {onRequestCurrentLocation && (
+        <div className="absolute top-3 right-3 z-[400] flex flex-col gap-2">
+          <button
+            type="button"
+            onClick={handleRecenterOnCurrent}
+            disabled={isLocating}
+            aria-label={
+              isGpsLocation && isValidCoordinate(userCoords)
+                ? 'Center map on my current location'
+                : 'Detect and show my current location on map'
+            }
+            className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 bg-white/95 text-navy-900 text-xs font-semibold shadow-md hover:bg-navy-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-navy-700 disabled:opacity-60 transition-colors cursor-pointer"
+          >
+            {isLocating ? (
+              <Loader2 className="w-4 h-4 animate-spin text-navy-700" aria-hidden="true" />
+            ) : (
+              <Crosshair className="w-4 h-4 text-navy-700" aria-hidden="true" />
+            )}
+            <span>
+              {isLocating
+                ? 'Locating...'
+                : isGpsLocation && isValidCoordinate(userCoords)
+                  ? 'Center on Me'
+                  : 'My Location'}
+            </span>
+          </button>
+        </div>
+      )}
+
       <div className="px-4 py-2.5 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-x-5 gap-y-1.5 text-xs text-slate-700">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <span className="inline-flex items-center gap-1.5 font-medium">
-            <span className="w-3 h-3 rounded-full bg-navy-900 inline-block border border-white ring-1 ring-navy-900/30" />
+            <span className="w-3 h-3 rounded-full bg-blue-700 inline-block border border-white ring-1 ring-blue-700/30" />
             Your Location
           </span>
           <span className="inline-flex items-center gap-1.5 font-medium">

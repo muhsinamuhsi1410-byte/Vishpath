@@ -49,6 +49,8 @@ export interface UserLocation {
   coordinates: Coordinates | null;
   source: 'selector' | 'gps' | 'manual' | 'unset';
   isReliable: boolean;
+  accuracyMeters?: number;
+  detectedAt?: string;
 }
 
 export type RegistrySourceType =
@@ -149,6 +151,7 @@ export interface RouteFallbackInfo {
   geometry?: [number, number][];
   osmDirectionsUrl: string;
   fallbackMessage?: string;
+  errorReason?: 'NO_ORIGIN' | 'NO_DESTINATION' | 'NO_ROUTE_FOUND' | 'SERVICE_UNAVAILABLE';
 }
 
 export interface NavigationRouteItem {

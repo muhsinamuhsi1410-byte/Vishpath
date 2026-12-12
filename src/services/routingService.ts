@@ -33,7 +33,8 @@ export async function fetchOpenStreetMapRoute(
   origin: Coordinates | null,
   destination: Coordinates | null,
   fallbackPlaceQuery?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  fetchImpl: typeof fetch = fetch
 ): Promise<RouteFallbackInfo> {
   const osmDirectionsUrl = buildOsmDirectionsUrl(origin, destination, fallbackPlaceQuery);
 
@@ -42,25 +43,36 @@ export async function fetchOpenStreetMapRoute(
       available: false,
       provider: 'Fallback Only',
       osmDirectionsUrl,
+      errorReason: !origin ? 'NO_ORIGIN' : 'NO_DESTINATION',
       fallbackMessage: !origin
-        ? 'Your location is not currently set. Select your State, District, and City or allow GPS permission to check road directions.'
+        ? 'Your current location is not set yet. Click "Use Current Location" or choose your State, District, and City to calculate road directions.'
         : 'Verified hospital coordinates are unavailable. Use the facility address or contact emergency services directly.',
     };
   }
 
   const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), 6500);
+  const timeoutId = globalThis.setTimeout(() => controller.abort(), 7000);
 
   if (signal) {
-    signal.addEventListener('abort', () => controller.abort(), { once: true });
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
   }
 
   try {
     const url = `https://router.project-osrm.org/route/v1/driving/${origin.lng},${origin.lat};${destination.lng},${destination.lat}?overview=full&geometries=geojson`;
-    const response = await fetch(url, { signal: controller.signal });
+    const response = await fetchImpl(url, { signal: controller.signal });
 
     if (!response.ok) {
-      throw new Error(`Routing service responded with status ${response.status}`);
+      return {
+        available: false,
+        provider: 'Fallback Only',
+        osmDirectionsUrl,
+        errorReason: 'SERVICE_UNAVAILABLE',
+        fallbackMessage: `The OpenStreetMap routing service responded with HTTP ${response.status}. Use the verified hospital address below or open OpenStreetMap Directions in a new tab.`,
+      };
     }
 
     const data = (await response.json()) as {
@@ -73,14 +85,43 @@ export async function fetchOpenStreetMapRoute(
     };
 
     const route = data.routes?.[0];
-    if (data.code !== 'Ok' || !route || !route.geometry?.coordinates?.length) {
-      throw new Error('No road route returned by OpenStreetMap routing service.');
+    if (
+      data.code !== 'Ok' ||
+      !route ||
+      !Number.isFinite(route.distance) ||
+      !Number.isFinite(route.duration) ||
+      !route.geometry?.coordinates?.length
+    ) {
+      return {
+        available: false,
+        provider: 'Fallback Only',
+        osmDirectionsUrl,
+        errorReason: 'NO_ROUTE_FOUND',
+        fallbackMessage:
+          'No drivable road route was returned by OpenStreetMap between your location and this hospital. Use the verified hospital address below or open OpenStreetMap Directions.',
+      };
     }
 
-    const leafletCoords: [number, number][] = route.geometry.coordinates.map(([lng, lat]) => [
-      lat,
-      lng,
-    ]);
+    const leafletCoords: [number, number][] = route.geometry.coordinates
+      .filter(
+        (pair): pair is [number, number] =>
+          Array.isArray(pair) &&
+          pair.length >= 2 &&
+          Number.isFinite(pair[0]) &&
+          Number.isFinite(pair[1])
+      )
+      .map(([lng, lat]) => [lat, lng]);
+
+    if (leafletCoords.length < 2) {
+      return {
+        available: false,
+        provider: 'Fallback Only',
+        osmDirectionsUrl,
+        errorReason: 'NO_ROUTE_FOUND',
+        fallbackMessage:
+          'OpenStreetMap returned an incomplete route geometry. Use OpenStreetMap Directions in a new tab or call the hospital directly.',
+      };
+    }
 
     return {
       available: true,
@@ -95,10 +136,11 @@ export async function fetchOpenStreetMapRoute(
       available: false,
       provider: 'Fallback Only',
       osmDirectionsUrl,
+      errorReason: 'SERVICE_UNAVAILABLE',
       fallbackMessage:
-        'Live OpenStreetMap road routing is currently unavailable for this route. Use the verified hospital address below or open OpenStreetMap Directions in a new tab.',
+        'Live OpenStreetMap road routing is currently unavailable or timed out. Distance and travel time cannot be calculated right now — use the verified hospital address below or open OpenStreetMap Directions.',
     };
   } finally {
-    window.clearTimeout(timeoutId);
+    globalThis.clearTimeout(timeoutId);
   }
 }

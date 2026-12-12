@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   buildLocationFromSelection,
   clearSavedUserLocation,
+  GeolocationDetectionError,
+  type GeolocationErrorCode,
   loadSavedUserLocation,
   requestBrowserLocation,
   resolveManualLocationInput,
@@ -16,6 +18,8 @@ export function useUserLocation() {
   );
   const [isLocating, setIsLocating] = useState(false);
   const [locationError, setLocationError] = useState<string | null>(null);
+  const [locationErrorCode, setLocationErrorCode] = useState<GeolocationErrorCode | null>(null);
+  const [gpsFixCount, setGpsFixCount] = useState(0);
 
   useEffect(() => {
     return subscribeToLocationUpdates(() => {
@@ -25,6 +29,7 @@ export function useUserLocation() {
 
   const setUserLocation = useCallback((next: UserLocation) => {
     setLocationError(null);
+    setLocationErrorCode(null);
     saveUserLocation(next);
     setUserLocationState(next);
   }, []);
@@ -34,6 +39,7 @@ export function useUserLocation() {
       const built = buildLocationFromSelection(stateName, districtName, cityName);
       if (!built) {
         setLocationError('Please choose a valid Indian State/UT, District, and City.');
+        setLocationErrorCode(null);
         return false;
       }
       setUserLocation(built);
@@ -44,6 +50,7 @@ export function useUserLocation() {
 
   const clearUserLocation = useCallback(() => {
     setLocationError(null);
+    setLocationErrorCode(null);
     const cleared = clearSavedUserLocation();
     setUserLocationState(cleared);
   }, []);
@@ -55,6 +62,7 @@ export function useUserLocation() {
         setLocationError(
           'Enter any Indian State/UT, district, or city (e.g., Kochi, Bhubaneswar, Chennai, Pune, Delhi) or latitude, longitude (e.g., 9.9312, 76.2673).'
         );
+        setLocationErrorCode(null);
         return false;
       }
       setUserLocation(resolved);
@@ -66,15 +74,23 @@ export function useUserLocation() {
   const detectCurrentLocation = useCallback(async (): Promise<boolean> => {
     setIsLocating(true);
     setLocationError(null);
+    setLocationErrorCode(null);
     try {
       const detected = await requestBrowserLocation();
       saveUserLocation(detected);
       setUserLocationState(detected);
+      setGpsFixCount((count) => count + 1);
       return true;
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Unable to determine your current location.';
-      setLocationError(message);
+      if (err instanceof GeolocationDetectionError) {
+        setLocationErrorCode(err.code);
+        setLocationError(err.message);
+      } else {
+        setLocationErrorCode('UNKNOWN');
+        setLocationError(
+          err instanceof Error ? err.message : 'Unable to determine your current location.'
+        );
+      }
       return false;
     } finally {
       setIsLocating(false);
@@ -85,6 +101,8 @@ export function useUserLocation() {
     userLocation,
     isLocating,
     locationError,
+    locationErrorCode,
+    gpsFixCount,
     setLocationError,
     setUserLocation,
     selectStateDistrictCity,
