@@ -1,4 +1,7 @@
 import type { SnakeAiHealthStatus, SnakeIdentificationResult } from '../types';
+import { resolveSnakeImageMimeType } from '../utils/validation';
+
+const CLIENT_REQUEST_TIMEOUT_MS = 60_000;
 
 export class SnakeIdentificationApiError extends Error {
   code: string;
@@ -69,7 +72,32 @@ export async function analyzeSnakeImage(
   file: File,
   signal?: AbortSignal
 ): Promise<SnakeIdentificationResult> {
+  const resolvedMime = resolveSnakeImageMimeType(file);
+  if (!resolvedMime) {
+    throw new SnakeIdentificationApiError(
+      'Unsupported file format. Please upload a JPEG, PNG, or WebP photograph.',
+      'INVALID_MIME_TYPE',
+      400
+    );
+  }
+
   const imageBase64 = await readFileAsBase64(file);
+
+  const requestController = new AbortController();
+  let timedOut = false;
+  const timeoutId = window.setTimeout(() => {
+    timedOut = true;
+    requestController.abort();
+  }, CLIENT_REQUEST_TIMEOUT_MS);
+
+  const handleExternalAbort = () => requestController.abort();
+  if (signal) {
+    if (signal.aborted) {
+      window.clearTimeout(timeoutId);
+      throw new SnakeIdentificationApiError('Analysis was cancelled before completion.', 'ABORTED', 0);
+    }
+    signal.addEventListener('abort', handleExternalAbort, { once: true });
+  }
 
   let response: Response;
   try {
@@ -81,11 +109,18 @@ export async function analyzeSnakeImage(
       },
       body: JSON.stringify({
         imageBase64,
-        mimeType: file.type,
+        mimeType: resolvedMime,
       }),
-      signal,
+      signal: requestController.signal,
     });
   } catch (err) {
+    if (timedOut) {
+      throw new SnakeIdentificationApiError(
+        'The request timed out while waiting for the AI service. Please try again or seek emergency medical care immediately.',
+        'TIMEOUT',
+        504
+      );
+    }
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw new SnakeIdentificationApiError(
         'Analysis was cancelled before completion.',
@@ -98,6 +133,11 @@ export async function analyzeSnakeImage(
       'NETWORK_ERROR',
       0
     );
+  } finally {
+    window.clearTimeout(timeoutId);
+    if (signal) {
+      signal.removeEventListener('abort', handleExternalAbort);
+    }
   }
 
   let payload: Record<string, unknown> | null = null;

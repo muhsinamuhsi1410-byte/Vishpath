@@ -1,6 +1,15 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight, Clock, Database, MapPin, Navigation, Phone } from 'lucide-react';
+import {
+  ArrowRight,
+  Clock,
+  Database,
+  MapPin,
+  Navigation,
+  Phone,
+  ShieldAlert,
+  ShieldCheck,
+} from 'lucide-react';
 import type { HospitalWithStock } from '../types';
 import {
   formatDistanceKm,
@@ -17,10 +26,14 @@ interface HospitalCardProps {
 /**
  * Displays a source-verified real hospital record with full address,
  * official contact number, emergency department info, data source attribution,
- * verification date, and 4-state antivenom stock status.
+ * facility ID, verification/update dates, explicit distinction between official
+ * registry listing vs. independently verified emergency services, and separate
+ * 4-state antivenom stock status.
  */
 export const HospitalCard: React.FC<HospitalCardProps> = ({ hospital }) => {
   const primaryContact = hospital.emergencyPhone || hospital.officialPhone;
+  const isEmergencyVerified =
+    hospital.emergencyVerificationStatus === 'INDEPENDENTLY_VERIFIED';
 
   return (
     <article className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 transition-colors hover:border-navy-200">
@@ -41,7 +54,12 @@ export const HospitalCard: React.FC<HospitalCardProps> = ({ hospital }) => {
               {hospital.name}
             </Link>
           </h3>
-          <p className="text-xs text-slate-500 mt-0.5">{hospital.facilityType}</p>
+          <p className="text-xs text-slate-500 mt-0.5">
+            {hospital.facilityType}
+            {hospital.ownership ? ` · ${hospital.ownership}` : ''}
+            <span className="mx-1.5" aria-hidden="true">·</span>
+            <span className="font-mono text-slate-600">ID: {hospital.facilityId}</span>
+          </p>
         </div>
 
         <div className="sm:text-right shrink-0">
@@ -61,15 +79,46 @@ export const HospitalCard: React.FC<HospitalCardProps> = ({ hospital }) => {
         </div>
       </div>
 
+      {/* Explicit Distinction: Official Registration vs. Independent Emergency Verification */}
+      <div
+        className={`mt-3 rounded-lg border px-3 py-2 text-xs flex items-start gap-2 ${
+          isEmergencyVerified
+            ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+            : 'border-slate-200 bg-slate-50 text-slate-700'
+        }`}
+      >
+        {isEmergencyVerified ? (
+          <ShieldCheck className="w-3.5 h-3.5 text-emerald-700 shrink-0 mt-0.5" aria-hidden="true" />
+        ) : (
+          <ShieldAlert className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" aria-hidden="true" />
+        )}
+        <span>
+          {isEmergencyVerified ? (
+            <>
+              <strong className="font-semibold">Independently Verified Emergency Services:</strong>{' '}
+              Emergency details confirmed by authorised staff.
+            </>
+          ) : (
+            <>
+              <strong className="font-semibold">Officially Registered Facility:</strong> Listed in
+              official directory; emergency readiness not independently verified.
+            </>
+          )}
+        </span>
+      </div>
+
       <p className="mt-3 text-sm text-slate-700 flex items-start gap-2 leading-relaxed">
         <MapPin className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" aria-hidden="true" />
-        <span>{hospital.address}</span>
+        <span>
+          {hospital.address}
+          {hospital.pincode ? ` — ${hospital.pincode}` : ''}
+        </span>
       </p>
 
-      {/* Antivenom Stock & Directory Source Verification */}
+      {/* Antivenom Stock (Separate Entity) & Directory Source Attribution */}
       <div className="mt-4 pt-4 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs sm:text-sm">
         <div className="space-y-1">
-          <p className="text-xs text-slate-500">Antivenom Stock Status</p>
+          <p className="text-xs text-slate-500">Antivenom Stock (Separate Live Entity)</p>
           <StockStatusIndicator
             status={hospital.stock.status}
             quantityVials={hospital.stock.quantityVials}
@@ -82,7 +131,7 @@ export const HospitalCard: React.FC<HospitalCardProps> = ({ hospital }) => {
                 {formatTimestamp(hospital.stock.lastVerifiedAt)}
               </span>
             ) : (
-              <span>No staff verification recorded</span>
+              <span>No staff confirmation recorded</span>
             )}
           </p>
           {hospital.stock.isStaffAuthenticatedPrototype && hospital.stock.verifiedByStaffName && (
@@ -93,13 +142,16 @@ export const HospitalCard: React.FC<HospitalCardProps> = ({ hospital }) => {
         </div>
 
         <div className="space-y-1">
-          <p className="text-xs text-slate-500">Directory Source &amp; Verification</p>
+          <p className="text-xs text-slate-500">Official Directory Attribution</p>
           <p className="text-xs sm:text-sm font-medium text-slate-800 flex items-start gap-1.5">
             <Database className="w-3.5 h-3.5 text-navy-700 shrink-0 mt-0.5" aria-hidden="true" />
             <span>{hospital.dataSource}</span>
           </p>
           <p className="text-xs text-slate-500 font-mono tabular-nums">
             Verified: {formatTimestamp(hospital.verificationDate)}
+          </p>
+          <p className="text-xs text-slate-500 font-mono tabular-nums">
+            Updated: {formatTimestamp(hospital.lastUpdatedAt)}
           </p>
         </div>
       </div>

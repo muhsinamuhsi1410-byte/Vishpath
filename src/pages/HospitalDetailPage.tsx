@@ -9,6 +9,7 @@ import {
   MapPin,
   Navigation,
   Phone,
+  ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
 import { DataSourceNoticeBanner } from '../components/DataSourceNoticeBanner';
@@ -25,6 +26,7 @@ import {
   formatTimestamp,
   toTelHref,
 } from '../utils/formatters';
+import { isSafeHttpUrl } from '../utils/validation';
 
 /**
  * Verified Hospital Detail Page:
@@ -105,7 +107,54 @@ export const HospitalDetailPage: React.FC = () => {
               <h1 className="mt-1.5 text-2xl sm:text-3xl font-extrabold text-navy-900 tracking-tight">
                 {hospital.name}
               </h1>
-              <p className="text-xs sm:text-sm text-slate-500 mt-1">{hospital.facilityType}</p>
+              <p className="text-xs sm:text-sm text-slate-500 mt-1">
+                {hospital.facilityType}
+                {hospital.ownership ? ` · ${hospital.ownership}` : ''}
+                <span className="mx-1.5" aria-hidden="true">·</span>
+                <span className="font-mono text-slate-600">Facility ID: {hospital.facilityId}</span>
+              </p>
+            </div>
+
+            {/* Clear Distinction: Official Directory Registration vs. Independent Emergency Verification */}
+            <div
+              role="note"
+              className={`rounded-xl border px-4 py-3 flex items-start gap-2.5 text-xs sm:text-sm ${
+                hospital.emergencyVerificationStatus === 'INDEPENDENTLY_VERIFIED'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                  : 'border-slate-200 bg-slate-50 text-slate-800'
+              }`}
+            >
+              {hospital.emergencyVerificationStatus === 'INDEPENDENTLY_VERIFIED' ? (
+                <ShieldCheck
+                  className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+              ) : (
+                <ShieldAlert
+                  className="w-4 h-4 text-slate-500 shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+              )}
+              <p className="leading-relaxed">
+                {hospital.emergencyVerificationStatus === 'INDEPENDENTLY_VERIFIED' ? (
+                  <>
+                    <strong className="font-semibold">
+                      Independently Verified Emergency Services:
+                    </strong>{' '}
+                    Emergency department details for this facility have been confirmed by authorised
+                    staff. Antivenom stock is tracked separately below.
+                  </>
+                ) : (
+                  <>
+                    <strong className="font-semibold">
+                      Officially Registered Facility (Emergency Services Not Independently Verified):
+                    </strong>{' '}
+                    This facility appears in an official registry dataset. Listing does not
+                    independently guarantee 24/7 snakebite emergency care or antivenom availability —
+                    call ahead or dial 108 in an emergency.
+                  </>
+                )}
+              </p>
             </div>
 
             <div className="flex flex-wrap gap-3">
@@ -143,6 +192,7 @@ export const HospitalDetailPage: React.FC = () => {
                   <MapPin className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" aria-hidden="true" />
                   <span>
                     {hospital.address}
+                    {hospital.pincode ? ` — PIN ${hospital.pincode}` : ''}
                     <span className="block text-xs text-slate-500 mt-0.5">
                       City: {hospital.city} · District: {hospital.district} · State: {hospital.state}
                     </span>
@@ -208,32 +258,40 @@ export const HospitalDetailPage: React.FC = () => {
               {hospital.emergencyDepartmentDetails}
             </p>
 
-            <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-              <span className="inline-flex items-center gap-1.5">
-                <Database className="w-3.5 h-3.5 text-navy-700" aria-hidden="true" />
-                <span>
-                  Data Source: <strong className="text-navy-900">{hospital.dataSource}</strong>
-                  {hospital.dataSourceUrl && (
-                    <>
-                      {' '}
-                      (
-                      <a
-                        href={hospital.dataSourceUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="underline hover:text-navy-900"
-                      >
-                        Official Reference
-                      </a>
-                      )
-                    </>
-                  )}
+            <div className="pt-4 border-t border-slate-100 space-y-1.5 text-xs text-slate-600">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5">
+                  <Database className="w-3.5 h-3.5 text-navy-700" aria-hidden="true" />
+                  <span>
+                    Data Source: <strong className="text-navy-900">{hospital.dataSource}</strong>
+                    {isSafeHttpUrl(hospital.dataSourceUrl) && (
+                      <>
+                        {' '}
+                        (
+                        <a
+                          href={hospital.dataSourceUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline hover:text-navy-900"
+                        >
+                          Official Reference
+                        </a>
+                        )
+                      </>
+                    )}
+                  </span>
                 </span>
-              </span>
-              <span className="font-mono tabular-nums">
-                Directory Verified: {formatTimestamp(hospital.verificationDate)} by{' '}
-                {hospital.verifiedBy}
-              </span>
+                <span className="font-mono tabular-nums text-slate-700">
+                  Official Facility ID: {hospital.facilityId}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-slate-500">
+                <span>
+                  Directory Verified: {formatTimestamp(hospital.verificationDate)} by{' '}
+                  {hospital.verifiedBy}
+                </span>
+                <span>Last Updated: {formatTimestamp(hospital.lastUpdatedAt)}</span>
+              </div>
             </div>
           </section>
 

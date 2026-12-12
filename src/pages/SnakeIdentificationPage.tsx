@@ -135,16 +135,22 @@ export const SnakeIdentificationPage: React.FC = () => {
     };
   }, []);
 
-  // Revoke object URL and stop camera/pending request on unmount
+  // Revoke previous object URL whenever previewUrl changes or on unmount
   useEffect(() => {
     return () => {
       if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
+
+  // Stop active camera stream and abort any in-flight AI request only on component unmount
+  useEffect(() => {
+    return () => {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
       }
       abortControllerRef.current?.abort();
     };
-  }, [previewUrl]);
+  }, []);
 
   // Attach active MediaStream to <video> element once mounted
   useEffect(() => {

@@ -2,6 +2,7 @@ import { APP_CONFIG } from '../data/appConfig';
 import { VERIFIED_HOSPITALS_SEED } from '../data/hospitalsData';
 import type { HospitalFacility, ImportValidationResult } from '../types';
 import {
+  buildHospitalCompositeKey,
   type HospitalRegistrationInput,
   validateVerifiedHospitalRecord,
 } from '../utils/validation';
@@ -23,8 +24,8 @@ export function purgeLegacyDemoStorage(): void {
 }
 
 /**
- * Loads only records that pass strict source & verification validation.
- * Unverified or malformed records are silently excluded from display.
+ * Loads only records that pass strict source & verification validation and deduplicates
+ * by official facilityId and composite (name + state + district + coordinates) key.
  */
 export function loadVerifiedHospitals(): HospitalFacility[] {
   purgeLegacyDemoStorage();
@@ -43,15 +44,19 @@ export function loadVerifiedHospitals(): HospitalFacility[] {
   }
 
   const combined = [...VERIFIED_HOSPITALS_SEED, ...stored];
-  const uniqueMap = new Map<string, HospitalFacility>();
+  const uniqueByFacilityId = new Map<string, HospitalFacility>();
+  const seenCompositeKeys = new Set<string>();
 
   combined.forEach((item) => {
     if (!item || !item.isSourceVerified) return;
     const { record } = validateVerifiedHospitalRecord({
       id: item.id,
+      facilityId: item.facilityId,
       name: item.name,
       facilityType: item.facilityType,
+      ownership: item.ownership,
       address: item.address,
+      pincode: item.pincode,
       state: item.state,
       district: item.district,
       city: item.city,
@@ -61,17 +66,28 @@ export function loadVerifiedHospitals(): HospitalFacility[] {
       emergencyPhone: item.emergencyPhone,
       emergencyDepartment: item.emergencyDepartment,
       emergencyDepartmentDetails: item.emergencyDepartmentDetails,
+      emergencyVerificationStatus: item.emergencyVerificationStatus,
+      registrySourceType: item.registrySourceType,
       dataSource: item.dataSource,
       dataSourceUrl: item.dataSourceUrl,
       verificationDate: item.verificationDate,
+      lastUpdatedAt: item.lastUpdatedAt,
       verifiedBy: item.verifiedBy,
     });
-    if (record) {
-      uniqueMap.set(record.id, record);
+    if (!record) return;
+
+    const facKey = record.facilityId.toLowerCase();
+    const compKey = buildHospitalCompositeKey(record);
+
+    if (uniqueByFacilityId.has(facKey) || seenCompositeKeys.has(compKey)) {
+      return;
     }
+
+    uniqueByFacilityId.set(facKey, record);
+    seenCompositeKeys.add(compKey);
   });
 
-  return Array.from(uniqueMap.values());
+  return Array.from(uniqueByFacilityId.values());
 }
 
 export function saveVerifiedHospitals(records: HospitalFacility[]): HospitalFacility[] {
@@ -84,12 +100,61 @@ export function saveVerifiedHospitals(records: HospitalFacility[]): HospitalFaci
   return records;
 }
 
+/**
+ * Inserts or updates a verified hospital while preventing duplicates by facilityId
+ * or composite (name + state + district + rounded coordinates) key.
+ */
 export function upsertVerifiedHospital(record: HospitalFacility): HospitalFacility[] {
   const existing = loadVerifiedHospitals();
-  const next = existing.some((h) => h.id === record.id)
-    ? existing.map((h) => (h.id === record.id ? record : h))
-    : [...existing, record];
+  const facKey = record.facilityId.toLowerCase();
+  const compKey = buildHospitalCompositeKey(record);
+
+  const matchIndex = existing.findIndex(
+    (h) =>
+      h.id === record.id ||
+      h.facilityId.toLowerCase() === facKey ||
+      buildHospitalCompositeKey(h) === compKey
+  );
+
+  const next =
+    matchIndex >= 0
+      ? existing.map((h, idx) => (idx === matchIndex ? record : h))
+      : [...existing, record];
+
   return saveVerifiedHospitals(next);
+}
+
+/**
+ * Merges a batch of validated official hospital records while preventing duplicate entries.
+ * Returns exact added and skipped duplicate counts.
+ */
+export function mergeVerifiedHospitals(
+  incoming: HospitalFacility[]
+): { hospitals: HospitalFacility[]; addedCount: number; duplicateCount: number } {
+  const existing = loadVerifiedHospitals();
+  const seenFacilityIds = new Set(existing.map((h) => h.facilityId.toLowerCase()));
+  const seenCompositeKeys = new Set(existing.map((h) => buildHospitalCompositeKey(h)));
+
+  const toAdd: HospitalFacility[] = [];
+  let duplicateCount = 0;
+
+  incoming.forEach((rec) => {
+    const facKey = rec.facilityId.toLowerCase();
+    const compKey = buildHospitalCompositeKey(rec);
+    if (seenFacilityIds.has(facKey) || seenCompositeKeys.has(compKey)) {
+      duplicateCount += 1;
+      return;
+    }
+    seenFacilityIds.add(facKey);
+    seenCompositeKeys.add(compKey);
+    toAdd.push(rec);
+  });
+
+  const next = [...existing, ...toAdd];
+  if (toAdd.length > 0) {
+    saveVerifiedHospitals(next);
+  }
+  return { hospitals: next, addedCount: toAdd.length, duplicateCount };
 }
 
 export function updateHospitalContactInfo(
@@ -108,11 +173,15 @@ export function updateHospitalContactInfo(
     return { ok: false, error: 'Hospital record not found in verified registry.' };
   }
 
+  const nowIso = new Date().toISOString();
   const { record, errors } = validateVerifiedHospitalRecord({
     id: target.id,
+    facilityId: target.facilityId,
     name: target.name,
     facilityType: target.facilityType,
+    ownership: target.ownership,
     address: target.address,
+    pincode: target.pincode,
     state: target.state,
     district: target.district,
     city: target.city,
@@ -122,9 +191,16 @@ export function updateHospitalContactInfo(
     emergencyPhone: updates.emergencyPhone,
     emergencyDepartment: updates.emergencyDepartment,
     emergencyDepartmentDetails: updates.emergencyDepartmentDetails,
+    // When authorised hospital staff explicitly verify emergency details, upgrade status
+    emergencyVerificationStatus:
+      updates.emergencyDepartment !== 'Emergency Status Unspecified'
+        ? 'INDEPENDENTLY_VERIFIED'
+        : target.emergencyVerificationStatus,
+    registrySourceType: target.registrySourceType,
     dataSource: target.dataSource,
     dataSourceUrl: target.dataSourceUrl,
-    verificationDate: new Date().toISOString(),
+    verificationDate: target.verificationDate,
+    lastUpdatedAt: nowIso,
     verifiedBy: updates.verifiedBy,
   });
 
@@ -211,25 +287,39 @@ function parseCsvLines(csvText: string): string[][] {
 }
 
 /**
- * Parses and validates an imported official directory file (JSON or CSV).
- * Rejects any row missing required verification metadata, valid India coordinates,
- * official contact number, or identifiable data source.
+ * Client-side official dataset validator & deduplicator (also mirrors server validation
+ * when offline). Rejects rows missing source attribution, valid India coordinates,
+ * official contact number, or valid Indian State/UT, and prevents duplicates.
  */
 export function parseAndValidateOfficialImport(
   fileContent: string,
-  format: 'json' | 'csv'
+  format: 'json' | 'csv',
+  existingHospitals: HospitalFacility[] = []
 ): ImportValidationResult {
   const validRecords: HospitalFacility[] = [];
   const rejectedRows: ImportValidationResult['rejectedRows'] = [];
+  const duplicatesSkipped: ImportValidationResult['duplicatesSkipped'] = [];
+  const statesSet = new Set<string>();
+
+  const seenFacilityIds = new Set(existingHospitals.map((h) => h.facilityId.toLowerCase()));
+  const seenCompositeKeys = new Set(existingHospitals.map((h) => buildHospitalCompositeKey(h)));
 
   let rawItems: HospitalRegistrationInput[] = [];
 
   if (format === 'json') {
     const parsed = JSON.parse(fileContent) as unknown;
-    if (!Array.isArray(parsed)) {
+    const rawArray = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).results)
+        ? ((parsed as Record<string, unknown>).results as unknown[])
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).records)
+          ? ((parsed as Record<string, unknown>).records as unknown[])
+          : null;
+
+    if (!rawArray) {
       throw new Error('JSON file must contain an array of verified hospital record objects.');
     }
-    rawItems = parsed as HospitalRegistrationInput[];
+    rawItems = rawArray as HospitalRegistrationInput[];
   } else {
     const rows = parseCsvLines(fileContent);
     if (rows.length < 2) {
@@ -243,66 +333,110 @@ export function parseAndValidateOfficialImport(
       };
       return {
         id: get('id') || undefined,
-        name: get('name'),
-        facilityType: get('facilitytype') || get('facility_type'),
-        address: get('address'),
+        facilityId: get('facility_id') || get('facilityid') || get('hfr_id') || get('sr_no') || undefined,
+        name: get('name') || get('hospital_name'),
+        facilityType: get('facilitytype') || get('facility_type') || get('hospital_category'),
+        ownership: get('ownership') || undefined,
+        address: get('address') || get('address_original_first_line'),
+        pincode: get('pincode') || get('pin_code') || undefined,
         state: get('state'),
         district: get('district'),
-        city: get('city'),
+        city: get('city') || get('town') || get('district'),
         lat: get('lat') || get('latitude'),
         lng: get('lng') || get('longitude'),
-        officialPhone: get('officialphone') || get('official_phone') || get('phone'),
-        emergencyPhone: get('emergencyphone') || get('emergency_phone') || undefined,
+        officialPhone: get('officialphone') || get('official_phone') || get('phone') || get('telephone'),
+        emergencyPhone: get('emergencyphone') || get('emergency_phone') || get('emergency_num') || undefined,
         emergencyDepartment: get('emergencydepartment') || get('emergency_department'),
         emergencyDepartmentDetails:
           get('emergencydepartmentdetails') || get('emergency_department_details'),
+        emergencyVerificationStatus:
+          get('emergency_verification_status') || get('emergencyverificationstatus') || 'REGISTERED_ONLY',
+        registrySourceType:
+          get('registry_source_type') || get('registrysourcetype') || undefined,
         dataSource: get('datasource') || get('data_source'),
-        dataSourceUrl: get('datasourceurl') || get('data_source_url') || undefined,
+        dataSourceUrl: get('datasourceurl') || get('data_source_url') || get('source_url') || undefined,
         verificationDate: get('verificationdate') || get('verification_date'),
+        lastUpdatedAt: get('last_updated_at') || get('lastupdatedat') || undefined,
         verifiedBy: get('verifiedby') || get('verified_by'),
       };
     });
   }
 
   rawItems.forEach((item, index) => {
+    const rowIndex = index + 1;
     const { record, errors } = validateVerifiedHospitalRecord(item);
-    if (record) {
-      validRecords.push(record);
-    } else {
+    if (!record) {
       rejectedRows.push({
-        rowIndex: index + 1,
+        rowIndex,
         hospitalName: typeof item?.name === 'string' ? item.name : undefined,
+        facilityId: typeof item?.facilityId === 'string' ? item.facilityId : undefined,
         reasons: errors,
       });
+      return;
     }
+
+    const facKey = record.facilityId.toLowerCase();
+    const compKey = buildHospitalCompositeKey(record);
+
+    if (seenFacilityIds.has(facKey) || seenCompositeKeys.has(compKey)) {
+      duplicatesSkipped.push({
+        rowIndex,
+        hospitalName: record.name,
+        facilityId: record.facilityId,
+        reason: seenFacilityIds.has(facKey)
+          ? `Duplicate facility ID (${record.facilityId})`
+          : 'Duplicate hospital name, district, and coordinates',
+      });
+      return;
+    }
+
+    seenFacilityIds.add(facKey);
+    seenCompositeKeys.add(compKey);
+    statesSet.add(record.state);
+    validRecords.push(record);
   });
 
-  return { validRecords, rejectedRows };
+  return {
+    detectedSchema: 'OFFICIAL_STANDARD',
+    validRecords,
+    rejectedRows,
+    duplicateCount: duplicatesSkipped.length,
+    duplicatesSkipped,
+    statesCovered: Array.from(statesSet).sort(),
+  };
 }
 
 /**
- * Generates an empty CSV header template (zero fictional rows) for mapping official
- * government datasets (ABDM HFR, data.gov.in, or State Health Department lists).
+ * Generates an empty CSV header template (zero fictional rows) including official
+ * facility_id, source_url, verification_date, last_updated_at, and registration distinction fields.
  */
 export function buildEmptyOfficialCsvTemplate(): string {
-  return [
-    'name',
-    'facility_type',
-    'address',
-    'state',
-    'district',
-    'city',
-    'latitude',
-    'longitude',
-    'official_phone',
-    'emergency_phone',
-    'emergency_department',
-    'emergency_department_details',
-    'data_source',
-    'data_source_url',
-    'verification_date',
-    'verified_by',
-  ].join(',') + '\n';
+  return (
+    [
+      'facility_id',
+      'name',
+      'facility_type',
+      'ownership',
+      'address',
+      'pincode',
+      'state',
+      'district',
+      'city',
+      'latitude',
+      'longitude',
+      'official_phone',
+      'emergency_phone',
+      'emergency_department',
+      'emergency_department_details',
+      'emergency_verification_status',
+      'registry_source_type',
+      'data_source',
+      'data_source_url',
+      'verification_date',
+      'last_updated_at',
+      'verified_by',
+    ].join(',') + '\n'
+  );
 }
 
 /**

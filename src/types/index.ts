@@ -51,15 +51,33 @@ export interface UserLocation {
   isReliable: boolean;
 }
 
+export type RegistrySourceType =
+  | 'ABDM_HFR'
+  | 'DATA_GOV_IN'
+  | 'STATE_HEALTH_DIRECTORY'
+  | 'AUTHORIZED_STAFF_ENTRY';
+
 /**
- * Verified real-world hospital record schema.
- * Records missing any required verification field are rejected by the registry validator.
+ * Explicitly distinguishes facilities that appear in an official government registry
+ * (such as ABDM HFR or data.gov.in) from facilities whose emergency / snakebite
+ * readiness has been independently verified by an authorised representative.
+ */
+export type EmergencyVerificationStatus =
+  | 'REGISTERED_ONLY'
+  | 'INDEPENDENTLY_VERIFIED';
+
+/**
+ * Verified real-world hospital directory record schema (strictly separate from live antivenom stock).
+ * Records missing required source attribution, valid India coordinates, or contact numbers are rejected.
  */
 export interface HospitalFacility {
   id: string;
+  facilityId: string;
   name: string;
   facilityType: string;
+  ownership?: string;
   address: string;
+  pincode?: string;
   state: string;
   district: string;
   city: string;
@@ -68,16 +86,19 @@ export interface HospitalFacility {
   emergencyPhone?: string;
   emergencyDepartment: EmergencyDepartmentStatus;
   emergencyDepartmentDetails: string;
+  emergencyVerificationStatus: EmergencyVerificationStatus;
+  registrySourceType: RegistrySourceType;
   dataSource: string;
   dataSourceUrl?: string;
   verificationDate: string; // ISO-8601 date/timestamp of official directory verification
+  lastUpdatedAt: string; // ISO-8601 date/timestamp of last source or staff record update
   verifiedBy: string;
   isSourceVerified: boolean;
 }
 
 /**
- * Staff-confirmed antivenom stock record.
- * Never inferred from hospital existence; expires automatically after the configured window.
+ * Staff-confirmed antivenom stock record (stored strictly separately from hospital directory data).
+ * Never inferred from hospital existence or official registration; expires automatically after 24h.
  */
 export interface HospitalStockRecord {
   hospitalId: string;
@@ -145,12 +166,45 @@ export interface StaffSession {
 }
 
 export interface ImportValidationResult {
+  detectedSchema?: 'ABDM_HFR_JSON' | 'DATA_GOV_IN_DATASET' | 'OFFICIAL_STANDARD';
   validRecords: HospitalFacility[];
   rejectedRows: Array<{
     rowIndex: number;
     hospitalName?: string;
+    facilityId?: string;
     reasons: string[];
   }>;
+  duplicateCount: number;
+  duplicatesSkipped: Array<{
+    rowIndex: number;
+    hospitalName: string;
+    facilityId: string;
+    reason: string;
+  }>;
+  statesCovered: string[];
+}
+
+export interface DirectoryConnectorStatus {
+  abdmHfr: {
+    configured: boolean;
+    environment: 'sandbox' | 'production';
+    gatewayUrl: string;
+    hfrBaseUrl: string;
+    missingEnvVars: string[];
+    documentationUrl: string;
+    portalUrl: string;
+    statusMessage: string;
+  };
+  dataGovIn: {
+    configured: boolean;
+    hasApiKey: boolean;
+    hasResourceId: boolean;
+    endpointBase: string;
+    missingEnvVars: string[];
+    portalUrl: string;
+    statusMessage: string;
+  };
+  supportedUploadFormats: string[];
 }
 
 export type SnakeIdentificationStatus =

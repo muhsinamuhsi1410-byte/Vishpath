@@ -15,10 +15,15 @@ import { APP_CONFIG } from '../data/appConfig';
 import { INDIA_STATES_AND_UTS } from '../data/indiaLocationsData';
 import { useHospitals } from '../hooks/useHospitals';
 import { useUserLocation } from '../hooks/useUserLocation';
-import type { AntivenomStockStatus, EmergencyDepartmentStatus } from '../types';
+import type {
+  AntivenomStockStatus,
+  EmergencyDepartmentStatus,
+  EmergencyVerificationStatus,
+} from '../types';
 
 type StockFilter = 'ALL' | AntivenomStockStatus;
 type EmergencyFilter = 'ALL' | EmergencyDepartmentStatus;
+type VerificationFilter = 'ALL' | EmergencyVerificationStatus;
 type SortMode = 'distance' | 'availability' | 'state';
 
 const FILTER_OPTIONS: { value: StockFilter; label: string }[] = [
@@ -68,6 +73,7 @@ export const HospitalFinderPage: React.FC = () => {
   const [districtFilter, setDistrictFilter] = useState<string>(userLocation.district || 'ALL');
   const [cityFilter, setCityFilter] = useState<string>('ALL');
   const [emergencyFilter, setEmergencyFilter] = useState<EmergencyFilter>('ALL');
+  const [verificationFilter, setVerificationFilter] = useState<VerificationFilter>('ALL');
   const [statusFilter, setStatusFilter] = useState<StockFilter>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortMode, setSortMode] = useState<SortMode>('distance');
@@ -118,17 +124,33 @@ export const HospitalFinderPage: React.FC = () => {
       if (districtFilter !== 'ALL' && hospital.district !== districtFilter) return false;
       if (cityFilter !== 'ALL' && hospital.city !== cityFilter) return false;
       if (emergencyFilter !== 'ALL' && hospital.emergencyDepartment !== emergencyFilter) return false;
+      if (
+        verificationFilter !== 'ALL' &&
+        hospital.emergencyVerificationStatus !== verificationFilter
+      ) {
+        return false;
+      }
       if (!query) return true;
       return (
         hospital.name.toLowerCase().includes(query) ||
+        hospital.facilityId.toLowerCase().includes(query) ||
         hospital.state.toLowerCase().includes(query) ||
         hospital.district.toLowerCase().includes(query) ||
         hospital.city.toLowerCase().includes(query) ||
         hospital.address.toLowerCase().includes(query) ||
+        (hospital.pincode && hospital.pincode.toLowerCase().includes(query)) ||
         hospital.dataSource.toLowerCase().includes(query)
       );
     });
-  }, [hospitals, stateFilter, districtFilter, cityFilter, emergencyFilter, searchQuery]);
+  }, [
+    hospitals,
+    stateFilter,
+    districtFilter,
+    cityFilter,
+    emergencyFilter,
+    verificationFilter,
+    searchQuery,
+  ]);
 
   const counts = useMemo(() => {
     return {
@@ -181,6 +203,7 @@ export const HospitalFinderPage: React.FC = () => {
     setDistrictFilter('ALL');
     setCityFilter('ALL');
     setEmergencyFilter('ALL');
+    setVerificationFilter('ALL');
     setStatusFilter('ALL');
     setSearchQuery('');
     setSortMode('distance');
@@ -265,7 +288,7 @@ export const HospitalFinderPage: React.FC = () => {
         aria-label="Filter verified hospitals across India"
         className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-4"
       >
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
           <div>
             <label
               htmlFor="finder-state-filter"
@@ -367,6 +390,25 @@ export const HospitalFinderPage: React.FC = () => {
               ))}
             </select>
           </div>
+
+          <div>
+            <label
+              htmlFor="finder-verification-filter"
+              className="block text-xs font-medium text-slate-600 mb-1"
+            >
+              Verification Level
+            </label>
+            <select
+              id="finder-verification-filter"
+              value={verificationFilter}
+              onChange={(e) => setVerificationFilter(e.target.value as VerificationFilter)}
+              className="w-full min-h-[42px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 focus:border-navy-700 focus:outline-none focus:ring-2 focus:ring-navy-700/15"
+            >
+              <option value="ALL">All Verified Sources</option>
+              <option value="INDEPENDENTLY_VERIFIED">Independently Verified Emergency</option>
+              <option value="REGISTERED_ONLY">Officially Registered Only</option>
+            </select>
+          </div>
         </div>
 
         <div className="pt-3 border-t border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -407,8 +449,8 @@ export const HospitalFinderPage: React.FC = () => {
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search hospital, city, or source..."
-                aria-label="Search hospital name, city, district, state, or source"
+                placeholder="Search hospital, facility ID, city, or source..."
+                aria-label="Search hospital name, facility ID, pincode, city, district, state, or source"
                 className="w-full sm:w-64 min-h-[42px] pl-9 pr-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-900 placeholder:text-slate-400 focus:border-navy-700 focus:outline-none focus:ring-2 focus:ring-navy-700/15"
               />
             </div>
@@ -481,6 +523,7 @@ export const HospitalFinderPage: React.FC = () => {
             </p>
             {(stateFilter !== 'ALL' ||
               emergencyFilter !== 'ALL' ||
+              verificationFilter !== 'ALL' ||
               statusFilter !== 'ALL' ||
               searchQuery.trim() !== '') && (
               <button

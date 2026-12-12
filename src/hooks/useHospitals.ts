@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   clearVerifiedHospitals,
   loadVerifiedHospitals,
+  mergeVerifiedHospitals,
   subscribeToRegistryUpdates,
   updateHospitalContactInfo,
   upsertVerifiedHospital,
@@ -96,7 +97,7 @@ export function useHospitals(userLocation: UserLocation) {
         state: record.state,
         city: record.city,
         updateType: sourceLabel,
-        summary: `Verified record added (Source: ${record.dataSource})`,
+        summary: `Verified record added (${record.facilityId}, Source: ${record.dataSource})`,
         updatedBy: record.verifiedBy,
         timestamp: new Date().toISOString(),
       });
@@ -106,23 +107,28 @@ export function useHospitals(userLocation: UserLocation) {
   );
 
   const importVerifiedHospitals = useCallback(
-    (records: HospitalFacility[], importedBy: string) => {
-      records.forEach((rec) => {
-        upsertVerifiedHospital(rec);
-      });
-      if (records.length > 0) {
+    (
+      records: HospitalFacility[],
+      importedBy: string
+    ): { addedCount: number; duplicateCount: number } => {
+      const { addedCount, duplicateCount } = mergeVerifiedHospitals(records);
+      if (addedCount > 0) {
+        const uniqueStates = Array.from(new Set(records.map((r) => r.state)));
         appendAuditLogEntry({
           hospitalId: records[0].id,
-          hospitalName: `${records.length} verified hospital record${records.length === 1 ? '' : 's'}`,
-          state: records.length === 1 ? records[0].state : 'Multiple States',
-          city: records.length === 1 ? records[0].city : 'Official Import',
+          hospitalName: `${addedCount} official hospital record${addedCount === 1 ? '' : 's'}`,
+          state: uniqueStates.length === 1 ? uniqueStates[0] : `${uniqueStates.length} States/UTs`,
+          city: addedCount === 1 ? records[0].city : 'Official Import',
           updateType: 'REGISTRY_IMPORT',
-          summary: `Imported ${records.length} validated record${records.length === 1 ? '' : 's'}`,
+          summary: `Imported ${addedCount} validated record${addedCount === 1 ? '' : 's'}${
+            duplicateCount > 0 ? ` (${duplicateCount} duplicate skipped)` : ''
+          }`,
           updatedBy: importedBy,
           timestamp: new Date().toISOString(),
         });
       }
       refreshAll();
+      return { addedCount, duplicateCount };
     },
     [refreshAll]
   );

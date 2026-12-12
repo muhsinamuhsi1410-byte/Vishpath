@@ -4,13 +4,16 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  CloudDownload,
   Database,
   Download,
+  ExternalLink,
   FileUp,
   Lock,
   LogOut,
   Phone,
   PlusCircle,
+  RefreshCw,
   Save,
   Trash2,
 } from 'lucide-react';
@@ -24,9 +27,18 @@ import {
   buildEmptyOfficialJsonTemplate,
   parseAndValidateOfficialImport,
 } from '../services/hospitalRegistryService';
+import {
+  fetchOfficialDirectoryStatus,
+  OfficialDirectoryApiError,
+  syncAbdmHfrFacilities,
+  syncDataGovInFacilities,
+  validateOfficialDatasetOnServer,
+} from '../services/officialDirectoryClient';
 import { loadStaffSession, saveStaffSession } from '../services/stockStorageService';
 import type {
+  DirectoryConnectorStatus,
   EmergencyDepartmentStatus,
+  EmergencyVerificationStatus,
   ImportValidationResult,
   StaffConfirmedStockStatus,
   StaffSession,
@@ -143,12 +155,25 @@ export const StaffDashboardPage: React.FC = () => {
   const [contactError, setContactError] = useState<string | null>(null);
   const [contactFeedback, setContactFeedback] = useState<string | null>(null);
 
+  // Official API connector status & sync state (ABDM HFR + data.gov.in)
+  const [connectorStatus, setConnectorStatus] = useState<DirectoryConnectorStatus | null>(null);
+  const [connectorLoading, setConnectorLoading] = useState(false);
+  const [syncStateInput, setSyncStateInput] = useState('');
+  const [syncDistrictInput, setSyncDistrictInput] = useState('');
+  const [activeSyncProvider, setActiveSyncProvider] = useState<'abdm' | 'data-gov' | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
+
   // File import state
   const importInputRef = useRef<HTMLInputElement | null>(null);
-  const [importSummary, setImportSummary] = useState<ImportValidationResult | null>(null);
+  const [isImportingFile, setIsImportingFile] = useState(false);
+  const [importSummary, setImportSummary] = useState<
+    (ImportValidationResult & { addedCount: number; totalDuplicatesSkipped: number }) | null
+  >(null);
   const [importError, setImportError] = useState<string | null>(null);
 
   // Manual verified hospital registration form state
+  const [regFacilityId, setRegFacilityId] = useState('');
   const [regName, setRegName] = useState('');
   const [regFacilityType, setRegFacilityType] = useState('');
   const [regAddress, setRegAddress] = useState('');
@@ -160,8 +185,10 @@ export const StaffDashboardPage: React.FC = () => {
   const [regOfficialPhone, setRegOfficialPhone] = useState('');
   const [regEmergencyPhone, setRegEmergencyPhone] = useState('');
   const [regEmergencyDept, setRegEmergencyDept] = useState<EmergencyDepartmentStatus>(
-    '24/7 Emergency Department'
+    'Emergency Status Unspecified'
   );
+  const [regEmergencyVerification, setRegEmergencyVerification] =
+    useState<EmergencyVerificationStatus>('REGISTERED_ONLY');
   const [regEmergencyDetails, setRegEmergencyDetails] = useState('');
   const [regDataSource, setRegDataSource] = useState('');
   const [regDataSourceUrl, setRegDataSourceUrl] = useState('');
@@ -170,6 +197,19 @@ export const StaffDashboardPage: React.FC = () => {
   );
   const [regErrors, setRegErrors] = useState<string[]>([]);
   const [regFeedback, setRegFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    setConnectorLoading(true);
+    fetchOfficialDirectoryStatus().then((statusRes) => {
+      if (!active) return;
+      setConnectorStatus(statusRes);
+      setConnectorLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!selectedHospital) return;
@@ -329,25 +369,111 @@ export const StaffDashboardPage: React.FC = () => {
     );
   };
 
+  const handleRefreshConnectors = async () => {
+    setConnectorLoading(true);
+    const statusRes = await fetchOfficialDirectoryStatus();
+    setConnectorStatus(statusRes);
+    setConnectorLoading(false);
+  };
+
+  const handleSyncOfficialApi = async (provider: 'abdm' | 'data-gov') => {
+    setSyncError(null);
+    setSyncFeedback(null);
+    setActiveSyncProvider(provider);
+
+    try {
+      const response =
+        provider === 'abdm'
+          ? await syncAbdmHfrFacilities({
+              state: syncStateInput || undefined,
+              district: syncDistrictInput.trim() || undefined,
+              existingHospitals: hospitals,
+            })
+          : await syncDataGovInFacilities({
+              state: syncStateInput || undefined,
+              district: syncDistrictInput.trim() || undefined,
+              limit: 50,
+              existingHospitals: hospitals,
+            });
+
+      const merged =
+        response.validRecords.length > 0
+          ? importVerifiedHospitals(
+              response.validRecords,
+              session?.staffName || (provider === 'abdm' ? 'ABDM HFR Sync' : 'data.gov.in Sync')
+            )
+          : { addedCount: 0, duplicateCount: 0 };
+
+      const totalDuplicates = response.duplicateCount + merged.duplicateCount;
+      setImportSummary({
+        ...response,
+        addedCount: merged.addedCount,
+        totalDuplicatesSkipped: totalDuplicates,
+      });
+      setSyncFeedback(
+        `Synced ${merged.addedCount} validated record(s) from ${
+          provider === 'abdm' ? 'ABDM HFR API' : 'data.gov.in API'
+        }. ${totalDuplicates} duplicate(s) skipped; ${response.rejectedRows.length} incomplete row(s) rejected. Antivenom stock defaults to Unknown.`
+      );
+    } catch (err) {
+      setSyncError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to sync from official government directory API.'
+      );
+    } finally {
+      setActiveSyncProvider(null);
+    }
+  };
+
   const handleOfficialFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     setImportError(null);
     setImportSummary(null);
+    setIsImportingFile(true);
+
+    const maxDirectoryBytes = 5 * 1024 * 1024;
+    if (file.size > maxDirectoryBytes) {
+      setImportError(
+        'Directory file exceeds the 5 MB upload limit. Split large files by state or district.'
+      );
+      setIsImportingFile(false);
+      if (importInputRef.current) {
+        importInputRef.current.value = '';
+      }
+      return;
+    }
 
     try {
       const text = await file.text();
       const format: 'json' | 'csv' = file.name.toLowerCase().endsWith('.json') ? 'json' : 'csv';
-      const result = parseAndValidateOfficialImport(text, format);
-      setImportSummary(result);
 
-      if (result.validRecords.length > 0) {
-        importVerifiedHospitals(
-          result.validRecords,
-          session?.staffName || 'Official Directory Import'
-        );
+      let result: ImportValidationResult;
+      try {
+        result = await validateOfficialDatasetOnServer(text, format, hospitals);
+      } catch (err) {
+        if (err instanceof OfficialDirectoryApiError) {
+          throw err;
+        }
+        // Offline / local fallback only when server is unreachable
+        result = parseAndValidateOfficialImport(text, format, hospitals);
       }
+
+      const merged =
+        result.validRecords.length > 0
+          ? importVerifiedHospitals(
+              result.validRecords,
+              session?.staffName || 'Official Directory Import'
+            )
+          : { addedCount: 0, duplicateCount: 0 };
+
+      setImportSummary({
+        ...result,
+        addedCount: merged.addedCount,
+        totalDuplicatesSkipped: result.duplicateCount + merged.duplicateCount,
+      });
     } catch (err) {
       setImportError(
         err instanceof Error
@@ -355,6 +481,7 @@ export const StaffDashboardPage: React.FC = () => {
           : 'Failed to parse official directory file. Check JSON or CSV formatting.'
       );
     } finally {
+      setIsImportingFile(false);
       if (importInputRef.current) {
         importInputRef.current.value = '';
       }
@@ -378,6 +505,7 @@ export const StaffDashboardPage: React.FC = () => {
     setRegFeedback(null);
 
     const { record, errors } = validateVerifiedHospitalRecord({
+      facilityId: regFacilityId || undefined,
       name: regName,
       facilityType: regFacilityType,
       address: regAddress,
@@ -390,9 +518,12 @@ export const StaffDashboardPage: React.FC = () => {
       emergencyPhone: regEmergencyPhone,
       emergencyDepartment: regEmergencyDept,
       emergencyDepartmentDetails: regEmergencyDetails,
+      emergencyVerificationStatus: regEmergencyVerification,
+      registrySourceType: 'MANUAL_VERIFIED',
       dataSource: regDataSource,
       dataSourceUrl: regDataSourceUrl,
       verificationDate: regVerificationDate,
+      lastUpdatedAt: new Date().toISOString(),
       verifiedBy: session?.staffName || 'Authorised Staff',
     });
 
@@ -404,10 +535,11 @@ export const StaffDashboardPage: React.FC = () => {
     registerVerifiedHospital(record, 'REGISTRY_ENTRY');
     setRegErrors([]);
     setRegFeedback(
-      `Registered verified hospital "${record.name}" (${record.city}, ${record.state}). Antivenom stock defaults to "Unknown" until confirmed by staff.`
+      `Registered verified hospital "${record.name}" (${record.facilityId}, ${record.city}, ${record.state}). Antivenom stock defaults to "Unknown" until confirmed by staff.`
     );
     setSelectedHospitalId(record.id);
 
+    setRegFacilityId('');
     setRegName('');
     setRegFacilityType('');
     setRegAddress('');
@@ -418,6 +550,7 @@ export const StaffDashboardPage: React.FC = () => {
     setRegOfficialPhone('');
     setRegEmergencyPhone('');
     setRegEmergencyDetails('');
+    setRegEmergencyVerification('REGISTERED_ONLY');
     setRegDataSource('');
     setRegDataSourceUrl('');
   };
@@ -971,18 +1104,231 @@ export const StaffDashboardPage: React.FC = () => {
                 )
               ) : (
                 <>
+                  {/* Official Government API Connectors (ABDM HFR & data.gov.in) */}
+                  <section className="rounded-2xl border border-slate-200 bg-white p-6 space-y-5">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h2 className="text-lg font-bold text-navy-900">
+                          Official Government Directory APIs (ABDM HFR &amp; data.gov.in)
+                        </h2>
+                        <p className="text-sm text-slate-600 mt-1 leading-relaxed">
+                          Server-side connectors for the official ABDM Health Facility Registry
+                          (HFR) and data.gov.in National Hospital Directory. Credentials stay
+                          strictly in server environment variables and are never exposed to the
+                          browser.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleRefreshConnectors}
+                        disabled={connectorLoading}
+                        className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-navy-900 hover:bg-slate-50 transition-colors cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${connectorLoading ? 'animate-spin' : ''}`}
+                          aria-hidden="true"
+                        />
+                        <span>Check Status</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs sm:text-sm">
+                      {/* ABDM HFR Status Card */}
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-navy-900">
+                            ABDM Health Facility Registry (HFR)
+                          </span>
+                          <span
+                            className={`font-semibold text-xs ${
+                              connectorStatus?.abdmHfr.configured
+                                ? 'text-emerald-700'
+                                : 'text-amber-800'
+                            }`}
+                          >
+                            {connectorStatus?.abdmHfr.configured
+                              ? `Configured (${connectorStatus.abdmHfr.environment})`
+                              : 'Not Connected'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          {connectorStatus?.abdmHfr.statusMessage ??
+                            'Requires NHA sandbox/production M4 access approval and server-side ABDM_CLIENT_ID / ABDM_CLIENT_SECRET.'}
+                        </p>
+                        {connectorStatus && !connectorStatus.abdmHfr.configured && (
+                          <p className="text-xs font-mono text-slate-700">
+                            Missing env: {connectorStatus.abdmHfr.missingEnvVars.join(', ')}
+                          </p>
+                        )}
+                        <div className="flex flex-wrap gap-3 pt-1 text-xs">
+                          <a
+                            href="https://sandbox.abdm.gov.in/"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 font-semibold text-navy-800 hover:underline"
+                          >
+                            <span>ABDM Sandbox</span>
+                            <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                          </a>
+                          <a
+                            href="https://hfr.abdm.gov.in/"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 font-semibold text-navy-800 hover:underline"
+                          >
+                            <span>HFR Portal</span>
+                            <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                          </a>
+                        </div>
+                      </div>
+
+                      {/* data.gov.in Status Card */}
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-navy-900">
+                            data.gov.in National Hospital Directory
+                          </span>
+                          <span
+                            className={`font-semibold text-xs ${
+                              connectorStatus?.dataGovIn.configured
+                                ? 'text-emerald-700'
+                                : 'text-amber-800'
+                            }`}
+                          >
+                            {connectorStatus?.dataGovIn.configured ? 'Configured' : 'Not Connected'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          {connectorStatus?.dataGovIn.statusMessage ??
+                            'Requires server-side DATA_GOV_IN_API_KEY and DATA_GOV_IN_RESOURCE_ID for the OGD National Hospital Directory dataset.'}
+                        </p>
+                        {connectorStatus && !connectorStatus.dataGovIn.configured && (
+                          <p className="text-xs font-mono text-slate-700">
+                            Missing env: {connectorStatus.dataGovIn.missingEnvVars.join(', ')}
+                          </p>
+                        )}
+                        <div className="pt-1 text-xs">
+                          <a
+                            href="https://www.data.gov.in/catalog/hospital-directory-national-health-portal"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 font-semibold text-navy-800 hover:underline"
+                          >
+                            <span>Open data.gov.in Hospital Catalog</span>
+                            <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                          </a>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Optional State / District Filter for Live API Sync */}
+                    <div className="pt-3 border-t border-slate-100 space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label
+                            htmlFor="api-sync-state"
+                            className="block text-xs font-semibold text-navy-900 mb-1"
+                          >
+                            State / Union Territory Filter (Optional)
+                          </label>
+                          <select
+                            id="api-sync-state"
+                            value={syncStateInput}
+                            onChange={(e) => setSyncStateInput(e.target.value)}
+                            className="w-full min-h-[42px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
+                          >
+                            <option value="">All States / Union Territories</option>
+                            {INDIA_STATES_AND_UTS.map((s) => (
+                              <option key={s.code} value={s.name}>
+                                {s.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="api-sync-district"
+                            className="block text-xs font-semibold text-navy-900 mb-1"
+                          >
+                            District Filter (Optional)
+                          </label>
+                          <input
+                            id="api-sync-district"
+                            type="text"
+                            value={syncDistrictInput}
+                            onChange={(e) => setSyncDistrictInput(e.target.value)}
+                            placeholder="e.g., Ernakulam, Khordha, Pune"
+                            className="w-full min-h-[42px] px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => handleSyncOfficialApi('abdm')}
+                          disabled={activeSyncProvider !== null}
+                          className="inline-flex items-center gap-2 min-h-[42px] px-4 py-2 rounded-lg bg-navy-900 text-white text-xs sm:text-sm font-semibold hover:bg-navy-800 transition-colors cursor-pointer disabled:opacity-60"
+                        >
+                          <CloudDownload className="w-4 h-4" aria-hidden="true" />
+                          <span>
+                            {activeSyncProvider === 'abdm'
+                              ? 'Syncing ABDM HFR...'
+                              : 'Sync from ABDM HFR API'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSyncOfficialApi('data-gov')}
+                          disabled={activeSyncProvider !== null}
+                          className="inline-flex items-center gap-2 min-h-[42px] px-4 py-2 rounded-lg border border-navy-900 bg-white text-navy-900 text-xs sm:text-sm font-semibold hover:bg-navy-50 transition-colors cursor-pointer disabled:opacity-60"
+                        >
+                          <CloudDownload className="w-4 h-4" aria-hidden="true" />
+                          <span>
+                            {activeSyncProvider === 'data-gov'
+                              ? 'Syncing data.gov.in...'
+                              : 'Sync from data.gov.in API'}
+                          </span>
+                        </button>
+                      </div>
+
+                      {syncError && (
+                        <div
+                          role="alert"
+                          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs sm:text-sm text-amber-950"
+                        >
+                          <strong className="font-semibold">API Connector Response: </strong>
+                          {syncError}
+                        </div>
+                      )}
+
+                      {syncFeedback && (
+                        <div
+                          role="status"
+                          className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 flex items-start gap-2.5 text-xs sm:text-sm text-emerald-900"
+                        >
+                          <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                          <span>{syncFeedback}</span>
+                        </div>
+                      )}
+                    </div>
+                  </section>
+
                   {/* Official Directory JSON / CSV Importer */}
                   <section className="rounded-2xl border border-slate-200 bg-white p-6 space-y-5">
                     <div>
                       <h2 className="text-lg font-bold text-navy-900">
-                        Import Verified Official Hospital Directory (JSON / CSV)
+                        Import Verified Official Hospital Directory (CSV / JSON)
                       </h2>
                       <p className="text-sm text-slate-600 mt-1 leading-relaxed">
-                        Upload verified hospital datasets exported from official sources such as
-                        ABDM Health Facility Registry (HFR), data.gov.in Hospital Directory, or
-                        State Health Department antivenom centre lists. Every row is strictly
-                        validated before display; rows missing source attribution, verified India
-                        coordinates, or valid contact numbers are automatically rejected.
+                        Upload official hospital datasets exported from{' '}
+                        <strong>ABDM HFR (JSON)</strong>,{' '}
+                        <strong>data.gov.in National Hospital Directory (CSV / JSON)</strong>, or{' '}
+                        <strong>State Health Department</strong> lists. The server auto-detects the
+                        official schema, canonicalises Indian State/UT names, prevents duplicate
+                        facilities, marks imported records as{' '}
+                        <em>Officially Registered (Emergency Unverified)</em>, and keeps antivenom
+                        stock strictly <strong>Unknown</strong> until confirmed by staff.
                       </p>
                     </div>
 
@@ -998,10 +1344,15 @@ export const StaffDashboardPage: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => importInputRef.current?.click()}
-                        className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2.5 rounded-lg bg-navy-900 text-white text-sm font-semibold hover:bg-navy-800 transition-colors cursor-pointer"
+                        disabled={isImportingFile}
+                        className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2.5 rounded-lg bg-navy-900 text-white text-sm font-semibold hover:bg-navy-800 transition-colors cursor-pointer disabled:opacity-60"
                       >
                         <FileUp className="w-4 h-4" aria-hidden="true" />
-                        <span>Upload Official CSV / JSON File</span>
+                        <span>
+                          {isImportingFile
+                            ? 'Validating Official Dataset...'
+                            : 'Upload Official CSV / JSON File'}
+                        </span>
                       </button>
 
                       <button
@@ -1042,21 +1393,46 @@ export const StaffDashboardPage: React.FC = () => {
                     )}
 
                     {importSummary && (
-                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2 text-xs sm:text-sm">
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2.5 text-xs sm:text-sm">
                         <p className="font-semibold text-navy-900">
-                          Import Validation Summary: {importSummary.validRecords.length} verified
-                          record(s) imported · {importSummary.rejectedRows.length} row(s) rejected
+                          Validation Summary (
+                          {(importSummary.detectedSchema ?? 'OFFICIAL_STANDARD').replace(/_/g, ' ')}
+                          ): {importSummary.addedCount} added ·{' '}
+                          {importSummary.totalDuplicatesSkipped} duplicate(s) skipped ·{' '}
+                          {importSummary.rejectedRows.length} row(s) rejected
                         </p>
+                        {importSummary.statesCovered.length > 0 && (
+                          <p className="text-xs text-slate-700">
+                            <strong>States / UTs in import:</strong>{' '}
+                            {importSummary.statesCovered.join(', ')}
+                          </p>
+                        )}
+                        {importSummary.duplicatesSkipped.length > 0 && (
+                          <div className="space-y-1 text-amber-900">
+                            <p className="text-xs font-semibold">Duplicates prevented:</p>
+                            <ul className="space-y-0.5 text-xs list-disc pl-5">
+                              {importSummary.duplicatesSkipped.slice(0, 5).map((dup) => (
+                                <li key={`${dup.rowIndex}-${dup.facilityId}`}>
+                                  Row {dup.rowIndex} ({dup.hospitalName}, {dup.facilityId}):{' '}
+                                  {dup.reason}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
                         {importSummary.rejectedRows.length > 0 && (
-                          <ul className="space-y-1 text-red-800 list-disc pl-5">
-                            {importSummary.rejectedRows.slice(0, 8).map((rej) => (
-                              <li key={rej.rowIndex}>
-                                Row {rej.rowIndex}
-                                {rej.hospitalName ? ` (${rej.hospitalName})` : ''}:{' '}
-                                {rej.reasons.join(' ')}
-                              </li>
-                            ))}
-                          </ul>
+                          <div className="space-y-1 text-red-800">
+                            <p className="text-xs font-semibold">Rejected rows:</p>
+                            <ul className="space-y-0.5 text-xs list-disc pl-5">
+                              {importSummary.rejectedRows.slice(0, 8).map((rej) => (
+                                <li key={rej.rowIndex}>
+                                  Row {rej.rowIndex}
+                                  {rej.hospitalName ? ` (${rej.hospitalName})` : ''}:{' '}
+                                  {rej.reasons.join(' ')}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
                         )}
                       </div>
                     )}
@@ -1072,8 +1448,8 @@ export const StaffDashboardPage: React.FC = () => {
                     </div>
 
                     <form onSubmit={handleRegisterHospital} className="space-y-4">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                        <div className="sm:col-span-2">
                           <label
                             htmlFor="reg-name"
                             className="block text-xs font-semibold text-navy-900 mb-1"
@@ -1090,6 +1466,25 @@ export const StaffDashboardPage: React.FC = () => {
                         </div>
                         <div>
                           <label
+                            htmlFor="reg-facility-id"
+                            className="block text-xs font-semibold text-navy-900 mb-1"
+                          >
+                            Official Facility / HFR ID
+                          </label>
+                          <input
+                            id="reg-facility-id"
+                            type="text"
+                            value={regFacilityId}
+                            onChange={(e) => setRegFacilityId(e.target.value)}
+                            placeholder="e.g., IN2910000123"
+                            className="w-full min-h-[42px] px-3 py-2 rounded-lg border border-slate-300 font-mono text-sm"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                          <label
                             htmlFor="reg-type"
                             className="block text-xs font-semibold text-navy-900 mb-1"
                           >
@@ -1103,6 +1498,31 @@ export const StaffDashboardPage: React.FC = () => {
                             placeholder="e.g., Government Medical College, District Hospital, CHC"
                             className="w-full min-h-[42px] px-3 py-2 rounded-lg border border-slate-300 text-sm"
                           />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="reg-verification-level"
+                            className="block text-xs font-semibold text-navy-900 mb-1"
+                          >
+                            Emergency Verification Level *
+                          </label>
+                          <select
+                            id="reg-verification-level"
+                            value={regEmergencyVerification}
+                            onChange={(e) =>
+                              setRegEmergencyVerification(
+                                e.target.value as EmergencyVerificationStatus
+                              )
+                            }
+                            className="w-full min-h-[42px] px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm"
+                          >
+                            <option value="REGISTERED_ONLY">
+                              Officially Registered Only (Emergency Unverified)
+                            </option>
+                            <option value="INDEPENDENTLY_VERIFIED">
+                              Independently Verified Emergency Services
+                            </option>
+                          </select>
                         </div>
                       </div>
 

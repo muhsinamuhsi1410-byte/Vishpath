@@ -8,6 +8,12 @@ import {
   GEMINI_VISION_MODEL,
   identifySnakeWithGemini,
 } from './server/geminiSnakeService.ts';
+import {
+  getOfficialDirectoryStatus,
+  syncFromAbdmHfrApi,
+  syncFromDataGovInApi,
+  validateAndNormalizeOfficialDataset,
+} from './server/officialDirectoryService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,6 +21,35 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB safe limit
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+// Lightweight in-memory sliding-window rate limiter for POST /api/identify-snake
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 30;
+const rateLimitBuckets = new Map<string, number[]>();
+
+function isRateLimited(clientKey: string): boolean {
+  const now = Date.now();
+  const windowStart = now - RATE_LIMIT_WINDOW_MS;
+  const recent = (rateLimitBuckets.get(clientKey) ?? []).filter((ts) => ts > windowStart);
+
+  if (recent.length >= RATE_LIMIT_MAX_REQUESTS) {
+    rateLimitBuckets.set(clientKey, recent);
+    return true;
+  }
+
+  recent.push(now);
+  rateLimitBuckets.set(clientKey, recent);
+
+  // Prevent unbounded map growth
+  if (rateLimitBuckets.size > 2000) {
+    for (const [key, timestamps] of rateLimitBuckets.entries()) {
+      if (timestamps.every((ts) => ts <= windowStart)) {
+        rateLimitBuckets.delete(key);
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * Verifies actual image file signature (magic bytes) so malformed or spoofed
@@ -73,15 +108,39 @@ function mapGeminiError(error: unknown): { statusCode: number; code: string; mes
     };
   }
 
+  if (errObj?.code === 'INVALID_AI_JSON' || errObj?.code === 'EMPTY_RESPONSE') {
+    return {
+      statusCode: 502,
+      code: errObj.code,
+      message:
+        errObj.message ||
+        'The AI service returned an unreadable response. Please retry or seek emergency medical care immediately.',
+    };
+  }
+
   const rawMessage = typeof errObj?.message === 'string' ? errObj.message : '';
   const status = errObj?.status || errObj?.statusCode || 500;
 
-  if (status === 400 || rawMessage.includes('API_KEY_INVALID')) {
+  if (
+    status === 401 ||
+    rawMessage.includes('API_KEY_INVALID') ||
+    rawMessage.includes('UNAUTHENTICATED') ||
+    rawMessage.toLowerCase().includes('api key not valid')
+  ) {
+    return {
+      statusCode: 401,
+      code: 'API_AUTH_ERROR',
+      message:
+        'Gemini API authentication failed. Verify that GEMINI_API_KEY in server configuration or Settings > Secrets is valid.',
+    };
+  }
+
+  if (status === 400) {
     return {
       statusCode: 400,
-      code: 'API_KEY_OR_REQUEST_INVALID',
+      code: 'INVALID_AI_REQUEST',
       message:
-        'The Gemini API rejected the request or API key. Check your GEMINI_API_KEY in Settings > Secrets and verify the uploaded image is valid.',
+        'The Gemini API rejected the image request. Verify the photograph is a valid JPEG, PNG, or WebP file and try again.',
     };
   }
 
@@ -122,6 +181,22 @@ function mapGeminiError(error: unknown): { statusCode: number; code: string; mes
 async function startServer() {
   const app = express();
 
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  // Baseline security headers (preserve iframe embedding compatibility)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Never cache API responses or user-submitted photo analysis results
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
   // Safe body limit accommodating up to 8 MB raw image encoded as base64
   app.use(express.json({ limit: '12mb' }));
 
@@ -137,6 +212,16 @@ async function startServer() {
 
   // Server-side multimodal snake identification endpoint (in-memory only, no permanent image storage)
   app.post('/api/identify-snake', async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (isRateLimited(clientIp)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        error:
+          'Too many image identification requests in a short period. Please wait a minute and try again, or seek emergency medical care immediately.',
+      });
+      return;
+    }
+
     try {
       const { imageBase64, mimeType } = (req.body ?? {}) as {
         imageBase64?: unknown;
@@ -197,11 +282,168 @@ async function startServer() {
     }
   });
 
-  // Handle oversized JSON payloads gracefully
+  // Official India Hospital Directory integration status (never exposes secrets)
+  app.get('/api/directory/status', (_req, res) => {
+    res.json(getOfficialDirectoryStatus());
+  });
+
+  // Secure server-side validation & deduplication for official CSV/JSON datasets (ABDM HFR, data.gov.in, State Health Dept)
+  app.post('/api/directory/validate-import', (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (isRateLimited(`dir-import:${clientIp}`)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        error: 'Too many directory import requests. Please wait a minute and try again.',
+      });
+      return;
+    }
+
+    try {
+      const { content, format, existingFacilityIds, existingCompositeKeys } = (req.body ?? {}) as {
+        content?: unknown;
+        format?: unknown;
+        existingFacilityIds?: unknown;
+        existingCompositeKeys?: unknown;
+      };
+
+      if (format !== 'json' && format !== 'csv') {
+        res.status(400).json({
+          code: 'INVALID_FORMAT',
+          error: 'Dataset format must be "json" or "csv".',
+        });
+        return;
+      }
+
+      if (typeof content !== 'string' || content.trim().length === 0) {
+        res.status(400).json({
+          code: 'EMPTY_DATASET',
+          error: 'Uploaded official dataset file is empty.',
+        });
+        return;
+      }
+
+      if (Buffer.byteLength(content, 'utf8') > 5 * 1024 * 1024) {
+        res.status(413).json({
+          code: 'DATASET_TOO_LARGE',
+          error: 'Dataset exceeds the 5 MB limit. Split large nationwide files by state or district.',
+        });
+        return;
+      }
+
+      const result = validateAndNormalizeOfficialDataset(content, format, {
+        facilityIds: Array.isArray(existingFacilityIds)
+          ? existingFacilityIds.filter((x): x is string => typeof x === 'string')
+          : [],
+        compositeKeys: Array.isArray(existingCompositeKeys)
+          ? existingCompositeKeys.filter((x): x is string => typeof x === 'string')
+          : [],
+      });
+
+      res.status(200).json(result);
+    } catch (err) {
+      res.status(400).json({
+        code: 'INVALID_DATASET',
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Unable to parse or validate official hospital dataset.',
+      });
+    }
+  });
+
+  // Authorised ABDM HFR API sync endpoint (fails honestly with 503 if credentials/approval are missing)
+  app.post('/api/directory/sync/abdm-hfr', async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (isRateLimited(`dir-abdm:${clientIp}`)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        error: 'Too many ABDM HFR sync requests. Please wait a minute and try again.',
+      });
+      return;
+    }
+
+    try {
+      const { state, district, facilityName, existingFacilityIds } = (req.body ?? {}) as {
+        state?: unknown;
+        district?: unknown;
+        facilityName?: unknown;
+        existingFacilityIds?: unknown;
+      };
+
+      const result = await syncFromAbdmHfrApi({
+        state: typeof state === 'string' ? state.trim() : undefined,
+        district: typeof district === 'string' ? district.trim() : undefined,
+        facilityName: typeof facilityName === 'string' ? facilityName.trim() : undefined,
+        existingFacilityIds: Array.isArray(existingFacilityIds)
+          ? existingFacilityIds.filter((x): x is string => typeof x === 'string')
+          : [],
+      });
+      res.status(200).json(result);
+    } catch (err) {
+      const e = err as Error & { code?: string; statusCode?: number };
+      res.status(e.statusCode || 502).json({
+        code: e.code || 'ABDM_SYNC_ERROR',
+        error:
+          e.message ||
+          'ABDM HFR sync failed. Verify server credentials and NHA M4 HFR access approval.',
+      });
+    }
+  });
+
+  // Official data.gov.in National Hospital Directory API sync endpoint (fails honestly with 503 if credentials missing)
+  app.post('/api/directory/sync/data-gov', async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (isRateLimited(`dir-ogd:${clientIp}`)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        error: 'Too many data.gov.in sync requests. Please wait a minute and try again.',
+      });
+      return;
+    }
+
+    try {
+      const { state, district, limit, offset, existingFacilityIds } = (req.body ?? {}) as {
+        state?: unknown;
+        district?: unknown;
+        limit?: unknown;
+        offset?: unknown;
+        existingFacilityIds?: unknown;
+      };
+
+      const result = await syncFromDataGovInApi({
+        state: typeof state === 'string' ? state.trim() : undefined,
+        district: typeof district === 'string' ? district.trim() : undefined,
+        limit: typeof limit === 'number' ? limit : undefined,
+        offset: typeof offset === 'number' ? offset : undefined,
+        existingFacilityIds: Array.isArray(existingFacilityIds)
+          ? existingFacilityIds.filter((x): x is string => typeof x === 'string')
+          : [],
+      });
+      res.status(200).json(result);
+    } catch (err) {
+      const e = err as Error & { code?: string; statusCode?: number };
+      res.status(e.statusCode || 502).json({
+        code: e.code || 'DATA_GOV_SYNC_ERROR',
+        error:
+          e.message ||
+          'data.gov.in National Hospital Directory sync failed. Check server API key and resource ID.',
+      });
+    }
+  });
+
+  // Explicit 404 JSON response for any unknown /api/* endpoint
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({
+      code: 'NOT_FOUND',
+      error: 'Requested API endpoint does not exist.',
+    });
+  });
+
+  // Sanitized JSON error middleware (oversized payload, malformed JSON, unexpected API errors)
   app.use(
     (
       err: { type?: string; status?: number },
-      _req: express.Request,
+      req: express.Request,
       res: express.Response,
       next: express.NextFunction
     ) => {
@@ -209,6 +451,20 @@ async function startServer() {
         res.status(413).json({
           code: 'IMAGE_TOO_LARGE',
           error: 'Image exceeds the maximum 8 MB upload limit. Please choose a smaller image.',
+        });
+        return;
+      }
+      if (err?.type === 'entity.parse.failed' || err?.status === 400) {
+        res.status(400).json({
+          code: 'INVALID_JSON',
+          error: 'Malformed JSON request payload.',
+        });
+        return;
+      }
+      if (req.path.startsWith('/api/')) {
+        res.status(500).json({
+          code: 'INTERNAL_SERVER_ERROR',
+          error: 'An unexpected server error occurred. Please try again.',
         });
         return;
       }

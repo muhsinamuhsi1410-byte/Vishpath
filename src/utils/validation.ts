@@ -1,7 +1,9 @@
 import { ALL_INDIAN_STATES_AND_UT_NAMES } from '../data/indiaLocationsData';
 import type {
   EmergencyDepartmentStatus,
+  EmergencyVerificationStatus,
   HospitalFacility,
+  RegistrySourceType,
   StaffConfirmedStockStatus,
 } from '../types';
 
@@ -21,9 +23,12 @@ export interface ValidationErrors {
 
 export interface HospitalRegistrationInput {
   id?: string;
+  facilityId?: string;
   name: string;
   facilityType: string;
+  ownership?: string;
   address: string;
+  pincode?: string;
   state: string;
   district: string;
   city: string;
@@ -33,9 +38,12 @@ export interface HospitalRegistrationInput {
   emergencyPhone?: string;
   emergencyDepartment: EmergencyDepartmentStatus | string;
   emergencyDepartmentDetails: string;
+  emergencyVerificationStatus?: EmergencyVerificationStatus | string;
+  registrySourceType?: RegistrySourceType | string;
   dataSource: string;
   dataSourceUrl?: string;
   verificationDate: string;
+  lastUpdatedAt?: string;
   verifiedBy: string;
 }
 
@@ -45,6 +53,56 @@ const VALID_EMERGENCY_STATUSES: EmergencyDepartmentStatus[] = [
   'Stabilization / Referral Unit',
   'Emergency Status Unspecified',
 ];
+
+const VALID_REGISTRY_SOURCES: RegistrySourceType[] = [
+  'ABDM_HFR',
+  'DATA_GOV_IN',
+  'STATE_HEALTH_DIRECTORY',
+  'AUTHORIZED_STAFF_ENTRY',
+];
+
+const STATE_ALIASES: Record<string, string> = {
+  orissa: 'Odisha',
+  pondicherry: 'Puducherry',
+  uttaranchal: 'Uttarakhand',
+  'nct of delhi': 'Delhi',
+  'national capital territory of delhi': 'Delhi',
+  'new delhi': 'Delhi',
+  'jammu & kashmir': 'Jammu and Kashmir',
+  'andaman & nicobar islands': 'Andaman and Nicobar Islands',
+  'andaman and nicobar': 'Andaman and Nicobar Islands',
+  'andaman & nicobar': 'Andaman and Nicobar Islands',
+  'dadra & nagar haveli': 'Dadra and Nagar Haveli and Daman and Diu',
+  'dadra and nagar haveli': 'Dadra and Nagar Haveli and Daman and Diu',
+  'daman & diu': 'Dadra and Nagar Haveli and Daman and Diu',
+  'daman and diu': 'Dadra and Nagar Haveli and Daman and Diu',
+  'dadra & nagar haveli and daman & diu': 'Dadra and Nagar Haveli and Daman and Diu',
+  'dnh & dd': 'Dadra and Nagar Haveli and Daman and Diu',
+  chattisgarh: 'Chhattisgarh',
+  telengana: 'Telangana',
+};
+
+export function canonicalizeIndianStateName(rawState: string): string | null {
+  const cleaned = rawState.trim().replace(/\s+/g, ' ');
+  if (!cleaned) return null;
+  const exact = ALL_INDIAN_STATES_AND_UT_NAMES.find(
+    (s) => s.toLowerCase() === cleaned.toLowerCase()
+  );
+  if (exact) return exact;
+  return STATE_ALIASES[cleaned.toLowerCase()] ?? null;
+}
+
+export function buildHospitalCompositeKey(record: {
+  name: string;
+  state: string;
+  district: string;
+  coordinates: { lat: number; lng: number };
+}): string {
+  const normName = record.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const normState = record.state.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const normDist = record.district.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return `${normName}|${normState}|${normDist}|${record.coordinates.lat.toFixed(3)}|${record.coordinates.lng.toFixed(3)}`;
+}
 
 /** Reject obvious placeholder/fictional phrases in imported or entered records */
 const DISALLOWED_DEMO_PATTERN = /\b(demo\s*data|fictional|fake|placeholder|sample\s*hospital|mock)\b/i;
@@ -65,7 +123,9 @@ export function validateVerifiedHospitalRecord(
 
   const name = String(input.name ?? '').trim();
   const facilityType = String(input.facilityType ?? '').trim() || 'Healthcare Facility';
+  const ownership = String(input.ownership ?? '').trim() || undefined;
   const address = String(input.address ?? '').trim();
+  const pincode = String(input.pincode ?? '').trim() || undefined;
   const state = String(input.state ?? '').trim();
   const district = String(input.district ?? '').trim();
   const city = String(input.city ?? '').trim();
@@ -76,7 +136,9 @@ export function validateVerifiedHospitalRecord(
   const dataSource = String(input.dataSource ?? '').trim();
   const dataSourceUrl = String(input.dataSourceUrl ?? '').trim();
   const verificationDate = String(input.verificationDate ?? '').trim();
+  const lastUpdatedRaw = String(input.lastUpdatedAt ?? '').trim();
   const verifiedBy = String(input.verifiedBy ?? '').trim();
+  const rawFacilityId = String(input.facilityId ?? '').trim();
 
   if (name.length < 3) {
     errors.push('Hospital name is required (minimum 3 characters).');
@@ -92,9 +154,7 @@ export function validateVerifiedHospitalRecord(
     errors.push('Demo, sample, mock, or fictional records are strictly rejected.');
   }
 
-  const matchedState = ALL_INDIAN_STATES_AND_UT_NAMES.find(
-    (s) => s.toLowerCase() === state.toLowerCase()
-  );
+  const matchedState = canonicalizeIndianStateName(state);
   if (!matchedState) {
     errors.push(`State/UT "${state || '(empty)'}" must match an official Indian State or Union Territory.`);
   }
@@ -162,6 +222,7 @@ export function validateVerifiedHospitalRecord(
     }
   }
 
+  let verifiedIso = '';
   if (!verificationDate) {
     errors.push('Verification date is required.');
   } else {
@@ -170,6 +231,20 @@ export function validateVerifiedHospitalRecord(
       errors.push('Verification date must be a valid ISO date.');
     } else if (parsedDate.getTime() > Date.now() + 5 * 60 * 1000) {
       errors.push('Verification date cannot be in the future.');
+    } else {
+      verifiedIso = parsedDate.toISOString();
+    }
+  }
+
+  let lastUpdatedIso = verifiedIso;
+  if (lastUpdatedRaw) {
+    const parsedUpdated = new Date(lastUpdatedRaw);
+    if (Number.isNaN(parsedUpdated.getTime())) {
+      errors.push('Last-updated date must be a valid ISO date if provided.');
+    } else if (parsedUpdated.getTime() > Date.now() + 5 * 60 * 1000) {
+      errors.push('Last-updated date cannot be in the future.');
+    } else {
+      lastUpdatedIso = parsedUpdated.toISOString();
     }
   }
 
@@ -181,18 +256,45 @@ export function validateVerifiedHospitalRecord(
     return { record: null, errors };
   }
 
+  const normalizedSourceTypeRaw = String(input.registrySourceType ?? '').trim().toUpperCase();
+  const registrySourceType: RegistrySourceType = VALID_REGISTRY_SOURCES.includes(
+    normalizedSourceTypeRaw as RegistrySourceType
+  )
+    ? (normalizedSourceTypeRaw as RegistrySourceType)
+    : dataSource.toLowerCase().includes('abdm') || dataSource.toLowerCase().includes('hfr')
+      ? 'ABDM_HFR'
+      : dataSource.toLowerCase().includes('data.gov')
+        ? 'DATA_GOV_IN'
+        : 'STATE_HEALTH_DIRECTORY';
+
+  const normalizedEmergVerif = String(input.emergencyVerificationStatus ?? '').trim().toUpperCase();
+  const emergencyVerificationStatus: EmergencyVerificationStatus =
+    normalizedEmergVerif === 'INDEPENDENTLY_VERIFIED'
+      ? 'INDEPENDENTLY_VERIFIED'
+      : 'REGISTERED_ONLY';
+
+  const normalizedFacilityId =
+    rawFacilityId ||
+    input.id?.trim() ||
+    `REG-${matchedState.slice(0, 3).toUpperCase()}-${Math.abs(
+      Math.round(lat * 1000) * 31 + Math.round(lng * 1000)
+    )}`;
+
   const normalizedId =
     input.id?.trim() ||
-    `verified-${matchedState.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}-${Math.random()
-      .toString(36)
-      .slice(2, 6)}`;
+    `${registrySourceType.toLowerCase()}-${normalizedFacilityId
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, '-')}`;
 
   return {
     record: {
       id: normalizedId,
+      facilityId: normalizedFacilityId,
       name,
       facilityType,
+      ownership,
       address,
+      pincode,
       state: matchedState,
       district,
       city,
@@ -204,10 +306,14 @@ export function validateVerifiedHospitalRecord(
       emergencyPhone: emergencyPhone || undefined,
       emergencyDepartment,
       emergencyDepartmentDetails:
-        emergencyDepartmentDetails || 'Verify emergency ward status directly with the facility.',
+        emergencyDepartmentDetails ||
+        'Registered facility. Verify 24/7 emergency ward and antivenom services directly with the hospital.',
+      emergencyVerificationStatus,
+      registrySourceType,
       dataSource,
       dataSourceUrl: dataSourceUrl || undefined,
-      verificationDate: new Date(verificationDate).toISOString(),
+      verificationDate: verifiedIso,
+      lastUpdatedAt: lastUpdatedIso || verifiedIso,
       verifiedBy,
       isSourceVerified: true,
     },
@@ -267,9 +373,25 @@ export function parseManualCoordinates(input: string): { lat: number; lng: numbe
   return { lat, lng };
 }
 
+export function resolveSnakeImageMimeType(
+  file: Pick<File, 'type' | 'name'>
+): 'image/jpeg' | 'image/png' | 'image/webp' | null {
+  const normalized = (file.type || '').toLowerCase();
+  if (normalized === 'image/jpeg' || normalized === 'image/jpg') return 'image/jpeg';
+  if (normalized === 'image/png') return 'image/png';
+  if (normalized === 'image/webp') return 'image/webp';
+
+  // Fallback for mobile gallery/camera pickers that omit file.type
+  const lowerName = (file.name || '').toLowerCase();
+  if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) return 'image/jpeg';
+  if (lowerName.endsWith('.png')) return 'image/png';
+  if (lowerName.endsWith('.webp')) return 'image/webp';
+  return null;
+}
+
 export function validateSnakePhotoFile(file: File): string | null {
-  const allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
-  if (!allowedTypes.includes(file.type)) {
+  const resolvedMime = resolveSnakeImageMimeType(file);
+  if (!resolvedMime) {
     return 'Unsupported file format. Please select a JPEG, PNG, or WebP photograph.';
   }
   if (file.size === 0) {
@@ -280,4 +402,14 @@ export function validateSnakePhotoFile(file: File): string | null {
     return 'Image exceeds the 8 MB limit. Please choose a smaller photograph.';
   }
   return null;
+}
+
+export function isSafeHttpUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
 }

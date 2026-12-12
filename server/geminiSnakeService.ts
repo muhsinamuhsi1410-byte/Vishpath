@@ -37,15 +37,15 @@ CRITICAL RULES:
    - Russell's Viper (Daboia russelii)
    - Saw-scaled Viper (Echis carinatus)
 3. Do NOT force a Big Four match. If the snake looks like another Indian species (for example Indian Rat Snake / Ptyas mucosa, Checkered Keelback / Fowlea piscator, Common Wolf Snake / Lycodon aulicus, Green Pit Viper, Indian Rock Python, etc.), report that species.
-4. If the image does NOT clearly contain a snake, set is_snake_visible to false, result_status to "NOT_A_SNAKE", possible_species to "No snake clearly visible", and scientific_name to "".
-5. If the image is blurry, dark, distant, cropped, occluded, low-resolution, or lacks diagnostic scale/head/pattern details, set result_status to "UNCERTAIN" or "UNKNOWN" instead of guessing.
+4. If the image clearly shows NO snake (for example household objects, people, landscapes, pets, or text), set is_snake_visible to false, result_status to "NOT_A_SNAKE", possible_species to "No snake clearly visible", and scientific_name to "".
+5. If the image is blurry, dark, distant, cropped, occluded, low-resolution, or lacks diagnostic scale/head/pattern details (including when a faint or partial snake-like shape cannot be confirmed), set result_status to "UNCERTAIN" or "UNKNOWN" instead of guessing a species.
 6. NEVER include confidence percentages or probabilities anywhere in the output.
 7. NEVER claim scientific confirmation.
 8. NEVER provide medical diagnosis, never declare a snakebite safe, never tell anyone whether they need antivenom, and never discourage immediate emergency hospital care.
 9. Keep every array concise (2 to 5 clear, plain-language points).`;
 
 const SNAKE_USER_PROMPT =
-  'Analyse this photograph for possible visual identification of an Indian snake species. Return strictly valid JSON matching the schema. Be conservative: if the image does not clearly show a snake return NOT_A_SNAKE; if details are too blurry, dark, partial, or ambiguous return UNCERTAIN or UNKNOWN.';
+  'Analyse this photograph for possible visual identification of an Indian snake species. Return strictly valid JSON matching the schema. Be conservative: if the image clearly contains no snake return NOT_A_SNAKE; if details are too blurry, dark, partial, or ambiguous return UNCERTAIN or UNKNOWN.';
 
 function createGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -85,8 +85,31 @@ function sanitizeStringArray(value: unknown, maxItems = 6): string[] {
     .slice(0, maxItems);
 }
 
+function parseJsonSafely(rawText: string): Record<string, unknown> {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    const parsed = JSON.parse(cleaned) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Parsed JSON is not an object.');
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    const err = new Error(
+      'The Gemini API returned an unreadable structured response. Please try again with a clearer image.'
+    );
+    (err as Error & { code?: string; statusCode?: number }).code = 'INVALID_AI_JSON';
+    (err as Error & { code?: string; statusCode?: number }).statusCode = 502;
+    throw err;
+  }
+}
+
 function normalizeModelOutput(rawJsonText: string): SnakeIdentificationResult {
-  const parsed = JSON.parse(rawJsonText) as Record<string, unknown>;
+  const parsed = parseJsonSafely(rawJsonText);
 
   const isSnakeVisible = Boolean(parsed.is_snake_visible);
   const rawStatus = typeof parsed.result_status === 'string' ? parsed.result_status.trim() : '';
@@ -97,7 +120,8 @@ function normalizeModelOutput(rawJsonText: string): SnakeIdentificationResult {
     ? (rawStatus as SnakeIdentificationStatus)
     : 'UNKNOWN';
 
-  if (!isSnakeVisible) {
+  // Resolve contradictory model output without erasing genuine UNCERTAIN/UNKNOWN judgements
+  if (!isSnakeVisible && resultStatus === 'POSSIBLE_MATCH') {
     resultStatus = 'NOT_A_SNAKE';
   }
 
@@ -109,6 +133,7 @@ function normalizeModelOutput(rawJsonText: string): SnakeIdentificationResult {
     scientificName = '';
   } else if (resultStatus === 'UNKNOWN') {
     possibleSpecies = possibleSpecies || 'Cannot identify species from this image';
+    scientificName = '';
   } else if (!possibleSpecies) {
     possibleSpecies = 'Unidentified snake (visual features unclear)';
     resultStatus = 'UNCERTAIN';
